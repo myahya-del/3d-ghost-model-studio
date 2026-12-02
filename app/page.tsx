@@ -156,7 +156,7 @@ function GarmentViewport({
     sceneRef.current = scene;
 
     const camera = new THREE.PerspectiveCamera(36, 1, 0.01, 100);
-    camera.position.set(0, 0.2, 4.6);
+    camera.position.set(0, 0.2, 5.8);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
@@ -332,7 +332,7 @@ function GarmentViewport({
         });
       },
       resetCamera() {
-        camera.position.set(0, 0.2, 4.6);
+        camera.position.set(0, 0.2, 5.8);
         controls.target.set(0, 0.1, 0);
         controls.update();
       },

@@ -117,3 +117,12 @@ button { color:inherit; }
 @media (max-width:500px) { .brand { font-size:12px; gap:8px; } .button { padding:0 10px; } .button-video { font-size:10px; } .model-options { grid-template-columns:1fr; } .stage-footer span:last-child { display:none; } }
 
 .artwork-error { color:#8c2f33; font-size:13px; }
+@media (min-width:821px) {
+  .studio-grid { height:calc(100vh - 68px); grid-template-rows:minmax(0,1fr); }
+  .viewport { height:100%; min-height:0; }
+}
+@media (max-width:620px) {
+  .topbar { flex-wrap:wrap; gap:8px; height:auto; padding:10px 14px; }
+  .top-actions { flex-wrap:wrap; gap:6px; }
+  .button-dark,.button-ghost { display:inline-block; }
+}
