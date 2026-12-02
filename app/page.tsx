@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import UPNG from 'upng-js';
 import { FABRIC_OPTIONS, MAX_ARTWORK, mixFabric, selectArtworkFiles } from './studio-rules.js';
+import { animationExportSize, stillExportSize } from './export-rules.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { DecalGeometry } from 'three/examples/jsm/geometries/DecalGeometry.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
@@ -419,7 +420,9 @@ function HoodieViewport({
     modelContainerRef.current = modelContainer;
     artworkGroupRef.current = artworkGroup;
 
+    let exportMode: 'still' | 'animation' | 'video' | null = null;
     const resize = () => {
+      if (exportMode) return;
       const width = mount.clientWidth;
       const height = mount.clientHeight;
       renderer.setSize(width, height, false);
@@ -446,24 +449,50 @@ function HoodieViewport({
         modelContainer.rotation.y += difference * 0.09;
       }
       controls.update();
-      renderer.render(scene, camera);
+      if (exportMode !== 'still' && exportMode !== 'animation') renderer.render(scene, camera);
       frame = requestAnimationFrame(animate);
     };
     animate();
 
+    const beginHighResolution = (mode: 'still' | 'video') => {
+      if (exportMode) throw new Error('Wait for the current export to finish.');
+      const { width, height } = stillExportSize(mount.clientWidth, mount.clientHeight);
+      const device = renderer.getContext();
+      if (device.getParameter(device.MAX_RENDERBUFFER_SIZE) < Math.max(width, height)) {
+        throw new Error('This graphics device cannot render a 4K export.');
+      }
+      const originalPixelRatio = renderer.getPixelRatio();
+      exportMode = mode;
+      renderer.setPixelRatio(1);
+      renderer.setSize(width, height, false);
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+      return () => {
+        exportMode = null;
+        renderer.setPixelRatio(originalPixelRatio);
+        resize();
+        renderer.render(scene, camera);
+      };
+    };
+
     apiRef.current = {
       async exportPng(filename) {
-        renderer.render(scene, camera);
-        const blob = await new Promise<Blob>((resolve, reject) => {
-          renderer.domElement.toBlob((result) => result ? resolve(result) : reject(new Error('The PNG could not be encoded.')), 'image/png');
-        });
+        const restore = beginHighResolution('still');
+        let blob: Blob;
+        try {
+          renderer.render(scene, camera);
+          blob = await new Promise<Blob>((resolve, reject) => {
+            renderer.domElement.toBlob((result) => result ? resolve(result) : reject(new Error('The PNG could not be encoded.')), 'image/png');
+          });
+        } finally {
+          restore();
+        }
         await saveExportBlob(blob, filename);
       },
       async exportAnimatedPng(filename) {
-        if (rotationCaptureRef.current) throw new Error('Wait for the current rotation export to finish.');
+        if (exportMode) throw new Error('Wait for the current export to finish.');
         const frameCount = 60;
-        const frameWidth = 640;
-        const frameHeight = Math.max(360, Math.round(frameWidth * renderer.domElement.height / Math.max(renderer.domElement.width, 1)));
+        const { width: frameWidth, height: frameHeight } = animationExportSize(renderer.domElement.width, renderer.domElement.height);
         const frameCanvas = document.createElement('canvas');
         frameCanvas.width = frameWidth;
         frameCanvas.height = frameHeight;
@@ -472,6 +501,7 @@ function HoodieViewport({
         const frames: ArrayBuffer[] = [];
         const previousRotation = modelContainer.rotation.y;
         const previousControlsEnabled = controls.enabled;
+        exportMode = 'animation';
         controls.enabled = false;
         spinRef.current = false;
         try {
@@ -484,8 +514,10 @@ function HoodieViewport({
             await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
           }
         } finally {
+          exportMode = null;
           modelContainer.rotation.y = previousRotation;
           controls.enabled = previousControlsEnabled;
+          resize();
           renderer.render(scene, camera);
         }
         const encoded = UPNG.encode(frames, frameWidth, frameHeight, 256, Array(frameCount).fill(50));
@@ -493,7 +525,7 @@ function HoodieViewport({
       },
       recordRotation(filename) {
         return new Promise<void>((resolve, reject) => {
-          if (rotationCaptureRef.current) {
+          if (exportMode) {
             reject(new Error('A rotation is already being recorded.'));
             return;
           }
@@ -509,7 +541,16 @@ function HoodieViewport({
             'video/webm',
           ].find((type) => MediaRecorder.isTypeSupported(type));
 
-          const stream = renderer.domElement.captureStream(60);
+          const restoreResolution = beginHighResolution('video');
+          let stream: MediaStream;
+          try {
+            renderer.render(scene, camera);
+            stream = renderer.domElement.captureStream(30);
+          } catch (error) {
+            restoreResolution();
+            reject(error);
+            return;
+          }
           const chunks: Blob[] = [];
           const previousControlsEnabled = controls.enabled;
           controls.enabled = false;
@@ -519,11 +560,12 @@ function HoodieViewport({
           try {
             recorder = new MediaRecorder(stream, {
               ...(mimeType ? { mimeType } : {}),
-              videoBitsPerSecond: 12_000_000,
+              videoBitsPerSecond: 30_000_000,
             });
           } catch (reason) {
             controls.enabled = previousControlsEnabled;
             stream.getTracks().forEach((track) => track.stop());
+            restoreResolution();
             reject(reason instanceof Error ? reason : new Error('Video recording could not start.'));
             return;
           }
@@ -531,6 +573,7 @@ function HoodieViewport({
           const restore = () => {
             controls.enabled = previousControlsEnabled;
             stream.getTracks().forEach((track) => track.stop());
+            restoreResolution();
           };
 
           recorder.ondataavailable = (event) => {
@@ -553,7 +596,13 @@ function HoodieViewport({
             });
           };
 
-          recorder.start(100);
+          try {
+            recorder.start(100);
+          } catch (error) {
+            restore();
+            reject(error);
+            return;
+          }
           rotationCaptureRef.current = {
             startTime: performance.now(),
             duration: 6_000,
@@ -815,6 +864,7 @@ function HoodieViewport({
       surfaceTexture = texture;
       materials.forEach((material) => {
         material.color.set(garmentColor);
+        if (modelSource.id === 'stitchedMannequin') material.color.multiplyScalar(0.36);
         material.map = texture;
         material.roughness = roughness;
         material.metalness = metalness;
@@ -842,7 +892,7 @@ function HoodieViewport({
         surfaceTexture.dispose();
       }
     };
-  }, [garmentColor, garmentTextureUrl, textureScale, primaryFabric, secondaryFabric, secondaryFabricPercent, modelReadyVersion]);
+  }, [garmentColor, garmentTextureUrl, textureScale, primaryFabric, secondaryFabric, secondaryFabricPercent, modelReadyVersion, modelSource.id]);
 
   useEffect(() => {
     stitchMaterialsRef.current.forEach((material) => {
@@ -1069,7 +1119,7 @@ export default function Home() {
           url,
           side: viewSide,
           x: 0,
-          y: 0,
+          y: modelKey === 'stitchedMannequin' ? 35 : 0,
           scale: 0.72,
           rotation: 0,
           opacity: 1,
