@@ -1,11 +1,37 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
+import UPNG from 'upng-js';
+import { FABRIC_OPTIONS, MAX_ARTWORK, mixFabric, selectArtworkFiles } from './studio-rules.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { DecalGeometry } from 'three/examples/jsm/geometries/DecalGeometry.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
-type GarmentSide = 'front' | 'back';
+type BuiltInModelKey =
+  | 'essential'
+  | 'denim'
+  | 'classicTee'
+  | 'zipPullover'
+  | 'longSleeveTee'
+  | 'studioTee'
+  | 'stitchedMannequin';
+type ModelKey = BuiltInModelKey | 'custom';
+type GarmentSide = 'front' | 'back' | 'left' | 'right';
+type FabricKind = keyof typeof FABRIC_OPTIONS;
+
+type ModelSource = {
+  id: ModelKey;
+  label: string;
+  detail: string;
+  path: string;
+  type: 'fbx' | 'glb';
+  editableMeshKeywords?: string[];
+  editableMaterialNames?: string[];
+  excludedMeshPrefixes?: string[];
+  stitchMaterialNames?: string[];
+  mannequinMeshKeywords?: string[];
+};
 
 type Artwork = {
   id: string;
@@ -23,7 +49,8 @@ type Artwork = {
 };
 
 type ViewportApi = {
-  exportPng: (filename: string) => void;
+  exportPng: (filename: string) => Promise<void>;
+  exportAnimatedPng: (filename: string) => Promise<void>;
   recordRotation: (filename: string) => Promise<void>;
   resetCamera: () => void;
 };
@@ -35,7 +62,62 @@ type RotationCapture = {
   finish: () => void;
 };
 
-const CLASSIC_TEE_URL = `${import.meta.env.BASE_URL}classic-tee.glb`;
+const BUILT_IN_MODELS: Record<BuiltInModelKey, ModelSource> = {
+  essential: {
+    id: 'essential',
+    label: 'Essential',
+    detail: 'Low-poly fleece',
+    path: `${import.meta.env.BASE_URL}models/low-poly-hoodie/source/hudiLP.fbx`,
+    type: 'fbx',
+  },
+  denim: {
+    id: 'denim',
+    label: 'Denim',
+    detail: 'Structured wash',
+    path: `${import.meta.env.BASE_URL}models/denim-hoodie/source/HODIE_8.glb`,
+    type: 'glb',
+    editableMeshKeywords: ['shirt', 'hood'],
+  },
+  classicTee: {
+    id: 'classicTee',
+    label: 'Classic Tee',
+    detail: 'Sculpted short sleeve',
+    path: `${import.meta.env.BASE_URL}classic-tee.glb`,
+    type: 'glb',
+  },
+  zipPullover: {
+    id: 'zipPullover',
+    label: 'Zip Pullover',
+    detail: 'Lightweight zip layer',
+    path: `${import.meta.env.BASE_URL}models/imported/zip-pullover/model.glb`,
+    type: 'glb',
+    editableMeshKeywords: ['pullover_low'],
+  },
+  longSleeveTee: {
+    id: 'longSleeveTee',
+    label: 'Long Sleeve',
+    detail: 'Heavy cotton silhouette',
+    path: `${import.meta.env.BASE_URL}models/imported/long-sleeve-tee/model.glb`,
+    type: 'glb',
+  },
+  studioTee: {
+    id: 'studioTee',
+    label: 'Studio Tee',
+    detail: 'Clean production base',
+    path: `${import.meta.env.BASE_URL}models/imported/gltf-tee/model.glb`,
+    type: 'glb',
+  },
+  stitchedMannequin: {
+    id: 'stitchedMannequin',
+    label: 'Stitched Mannequin Set',
+    detail: 'Hoodie, pants & contrast seams',
+    path: `${import.meta.env.BASE_URL}models/imported/stitched-mannequin-set/model.glb`,
+    type: 'glb',
+    editableMaterialNames: ['COTTON_TRUE_BLACK_SNOW_WHITE_STITCH'],
+    stitchMaterialNames: ['CLEAN_SNOW_WHITE_STITCH_ONLY'],
+    mannequinMeshKeywords: ['body', 'shoes'],
+  },
+};
 
 const GARMENT_SWATCHES = ['#171717', '#eeeae2', '#294f9f', '#6f7561', '#8c2f33', '#c88da5'];
 const ARTWORK_SWATCHES = ['#ffffff', '#171717', '#ef4444', '#2365d8', '#d7ff52', '#ff2f92'];
@@ -58,6 +140,111 @@ function disposeGroup(group: THREE.Group) {
   }
 }
 
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.download = filename;
+  link.href = url;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 2_000);
+}
+
+async function saveExportBlob(blob: Blob, filename: string) {
+  downloadBlob(blob, filename);
+}
+
+function drawFabricPattern(context: CanvasRenderingContext2D, kind: FabricKind, strength: number) {
+  context.save();
+  context.globalAlpha = strength;
+  context.lineWidth = 1;
+  if (kind === 'cotton') {
+    context.strokeStyle = '#b9b9b9';
+    for (let offset = 0; offset <= 256; offset += 8) {
+      context.beginPath(); context.moveTo(offset, 0); context.lineTo(offset, 256); context.stroke();
+      context.beginPath(); context.moveTo(0, offset); context.lineTo(256, offset); context.stroke();
+    }
+  } else if (kind === 'polyester') {
+    context.strokeStyle = '#a7a7a7';
+    for (let offset = -256; offset <= 256; offset += 9) {
+      context.beginPath(); context.moveTo(offset, 0); context.lineTo(offset + 256, 256); context.stroke();
+    }
+  } else if (kind === 'fleece') {
+    context.fillStyle = '#a4a4a4';
+    for (let index = 0; index < 850; index += 1) {
+      const x = (index * 47) % 256;
+      const y = (index * 83 + Math.floor(index / 7) * 19) % 256;
+      const radius = 0.5 + (index % 3) * 0.35;
+      context.beginPath(); context.arc(x, y, radius, 0, Math.PI * 2); context.fill();
+    }
+  } else if (kind === 'denim') {
+    context.strokeStyle = '#969696';
+    context.lineWidth = 1.35;
+    for (let offset = -256; offset <= 256; offset += 6) {
+      context.beginPath(); context.moveTo(offset, 0); context.lineTo(offset + 256, 256); context.stroke();
+    }
+    context.globalAlpha = strength * 0.35;
+    for (let offset = 0; offset <= 512; offset += 18) {
+      context.beginPath(); context.moveTo(offset, 0); context.lineTo(offset - 256, 256); context.stroke();
+    }
+  } else {
+    const gradient = context.createLinearGradient(0, 0, 256, 0);
+    gradient.addColorStop(0, '#b9b9b9'); gradient.addColorStop(0.5, '#ffffff'); gradient.addColorStop(1, '#b9b9b9');
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, 256, 256);
+  }
+  context.restore();
+}
+
+function createFabricTexture(primary: FabricKind, secondary: FabricKind, secondaryPercent: number, repeat: number) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  const context = canvas.getContext('2d');
+  if (!context) return null;
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, 256, 256);
+  const secondaryMix = secondaryPercent / 100;
+  drawFabricPattern(context, primary, (1 - secondaryMix) * 0.16);
+  drawFabricPattern(context, secondary, secondaryMix * 0.16);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.repeat.set(repeat, repeat);
+  texture.needsUpdate = true;
+  return texture;
+}
+
+function grayscaleFabricTexture(texture: THREE.Texture, repeat: number) {
+  const image = texture.image as CanvasImageSource & { width?: number; height?: number; naturalWidth?: number; naturalHeight?: number };
+  const sourceWidth = image.naturalWidth || image.width || 512;
+  const sourceHeight = image.naturalHeight || image.height || 512;
+  const ratio = Math.min(1, 1024 / Math.max(sourceWidth, sourceHeight));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(sourceWidth * ratio));
+  canvas.height = Math.max(1, Math.round(sourceHeight * ratio));
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  if (!context) return texture;
+  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+  for (let index = 0; index < pixels.data.length; index += 4) {
+    const luminance = (pixels.data[index] * 0.2126 + pixels.data[index + 1] * 0.7152 + pixels.data[index + 2] * 0.0722) / 255;
+    const neutral = Math.round(198 + luminance * 57);
+    pixels.data[index] = neutral;
+    pixels.data[index + 1] = neutral;
+    pixels.data[index + 2] = neutral;
+  }
+  context.putImageData(pixels, 0, 0);
+  texture.dispose();
+  const grayscale = new THREE.CanvasTexture(canvas);
+  grayscale.colorSpace = THREE.SRGBColorSpace;
+  grayscale.wrapS = grayscale.wrapT = THREE.RepeatWrapping;
+  grayscale.repeat.set(repeat, repeat);
+  grayscale.needsUpdate = true;
+  return grayscale;
+}
+
 function colorizeArtworkTexture(texture: THREE.Texture, tint: string) {
   const image = texture.image as HTMLImageElement;
   const sourceWidth = image.naturalWidth || image.width;
@@ -76,11 +263,10 @@ function colorizeArtworkTexture(texture: THREE.Texture, tint: string) {
   const tintGreen = (tintValue >> 8) & 255;
   const tintBlue = tintValue & 255;
   for (let index = 0; index < pixels.data.length; index += 4) {
-    const intensity = Math.max(pixels.data[index], pixels.data[index + 1], pixels.data[index + 2]) / 255;
-    const shading = 0.22 + intensity * 0.78;
-    pixels.data[index] = Math.round(tintRed * shading);
-    pixels.data[index + 1] = Math.round(tintGreen * shading);
-    pixels.data[index + 2] = Math.round(tintBlue * shading);
+    if (pixels.data[index + 3] === 0) continue;
+    pixels.data[index] = tintRed;
+    pixels.data[index + 1] = tintGreen;
+    pixels.data[index + 2] = tintBlue;
   }
   context.putImageData(pixels, 0, 0);
   texture.dispose();
@@ -90,10 +276,17 @@ function colorizeArtworkTexture(texture: THREE.Texture, tint: string) {
   return colorized;
 }
 
-function GarmentViewport({
+function HoodieViewport({
+  modelSource,
   garmentColor,
   garmentTextureUrl,
   textureScale,
+  primaryFabric,
+  secondaryFabric,
+  secondaryFabricPercent,
+  garmentScale,
+  stitchColor,
+  mannequinColor,
   artworks,
   activeArtworkId,
   viewSide,
@@ -105,9 +298,16 @@ function GarmentViewport({
   onArtworkChange,
   apiRef,
 }: {
+  modelSource: ModelSource;
   garmentColor: string;
   garmentTextureUrl: string;
   textureScale: number;
+  primaryFabric: FabricKind;
+  secondaryFabric: FabricKind;
+  secondaryFabricPercent: number;
+  garmentScale: number;
+  stitchColor: string;
+  mannequinColor: string;
   artworks: Artwork[];
   activeArtworkId: string | null;
   viewSide: GarmentSide;
@@ -125,13 +325,17 @@ function GarmentViewport({
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const modelContainerRef = useRef<THREE.Group | null>(null);
+  const garmentRootRef = useRef<THREE.Group | null>(null);
   const artworkGroupRef = useRef<THREE.Group | null>(null);
   const floorRef = useRef<THREE.Mesh | null>(null);
   const garmentMaterialsRef = useRef<THREE.MeshStandardMaterial[]>([]);
+  const stitchMaterialsRef = useRef<THREE.MeshBasicMaterial[]>([]);
+  const mannequinMaterialsRef = useRef<THREE.MeshStandardMaterial[]>([]);
   const garmentMeshesRef = useRef<THREE.Mesh[]>([]);
   const garmentBoundsRef = useRef<THREE.Box3 | null>(null);
   const spinRef = useRef(autoSpin);
   const sideRef = useRef(viewSide);
+  const garmentScaleRef = useRef(garmentScale);
   const rotationCaptureRef = useRef<RotationCapture | null>(null);
   const keyLightRef = useRef<THREE.DirectionalLight | null>(null);
   const [modelReadyVersion, setModelReadyVersion] = useState(0);
@@ -142,6 +346,7 @@ function GarmentViewport({
 
   useEffect(() => { spinRef.current = autoSpin; }, [autoSpin]);
   useEffect(() => { sideRef.current = viewSide; }, [viewSide]);
+  useEffect(() => { garmentScaleRef.current = garmentScale; }, [garmentScale]);
   useEffect(() => {
     if (keyLightRef.current) keyLightRef.current.intensity = lightIntensity;
   }, [lightIntensity]);
@@ -185,7 +390,7 @@ function GarmentViewport({
     controlsRef.current = controls;
 
     scene.add(new THREE.HemisphereLight('#fffaf2', '#66717b', 2.7));
-    const keyLight = new THREE.DirectionalLight('#fff7e9', lightIntensity);
+    const keyLight = new THREE.DirectionalLight('#ffffff', lightIntensity);
     keyLight.position.set(3.5, 5, 4);
     keyLight.castShadow = true;
     keyLightRef.current = keyLight;
@@ -193,7 +398,7 @@ function GarmentViewport({
     const frontFill = new THREE.DirectionalLight('#f4f7ff', 2.2);
     frontFill.position.set(-3, 1.5, 4.5);
     scene.add(frontFill);
-    const rim = new THREE.DirectionalLight('#b8d7f0', 2.8);
+    const rim = new THREE.DirectionalLight('#dceeff', 2.5);
     rim.position.set(-4, 2.5, -3.5);
     scene.add(rim);
 
@@ -226,7 +431,7 @@ function GarmentViewport({
     resize();
 
     const animate = () => {
-      const target = sideRef.current === 'front' ? 0 : Math.PI;
+      const target = ({ front: 0, right: Math.PI / 2, back: Math.PI, left: -Math.PI / 2 } as Record<GarmentSide, number>)[sideRef.current];
       const rotationCapture = rotationCaptureRef.current;
       if (rotationCapture) {
         const progress = clamp((performance.now() - rotationCapture.startTime) / rotationCapture.duration, 0, 1);
@@ -247,12 +452,44 @@ function GarmentViewport({
     animate();
 
     apiRef.current = {
-      exportPng(filename) {
+      async exportPng(filename) {
         renderer.render(scene, camera);
-        const link = document.createElement('a');
-        link.download = filename;
-        link.href = renderer.domElement.toDataURL('image/png');
-        link.click();
+        const blob = await new Promise<Blob>((resolve, reject) => {
+          renderer.domElement.toBlob((result) => result ? resolve(result) : reject(new Error('The PNG could not be encoded.')), 'image/png');
+        });
+        await saveExportBlob(blob, filename);
+      },
+      async exportAnimatedPng(filename) {
+        if (rotationCaptureRef.current) throw new Error('Wait for the current rotation export to finish.');
+        const frameCount = 60;
+        const frameWidth = 640;
+        const frameHeight = Math.max(360, Math.round(frameWidth * renderer.domElement.height / Math.max(renderer.domElement.width, 1)));
+        const frameCanvas = document.createElement('canvas');
+        frameCanvas.width = frameWidth;
+        frameCanvas.height = frameHeight;
+        const context = frameCanvas.getContext('2d', { willReadFrequently: true });
+        if (!context) throw new Error('The animated PNG canvas could not be created.');
+        const frames: ArrayBuffer[] = [];
+        const previousRotation = modelContainer.rotation.y;
+        const previousControlsEnabled = controls.enabled;
+        controls.enabled = false;
+        spinRef.current = false;
+        try {
+          for (let index = 0; index < frameCount; index += 1) {
+            modelContainer.rotation.y = previousRotation + (Math.PI * 2 * index) / frameCount;
+            renderer.render(scene, camera);
+            context.clearRect(0, 0, frameWidth, frameHeight);
+            context.drawImage(renderer.domElement, 0, 0, frameWidth, frameHeight);
+            frames.push(new Uint8Array(context.getImageData(0, 0, frameWidth, frameHeight).data).buffer);
+            await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+          }
+        } finally {
+          modelContainer.rotation.y = previousRotation;
+          controls.enabled = previousControlsEnabled;
+          renderer.render(scene, camera);
+        }
+        const encoded = UPNG.encode(frames, frameWidth, frameHeight, 256, Array(frameCount).fill(50));
+        await saveExportBlob(new Blob([encoded], { type: 'image/png' }), filename);
       },
       recordRotation(filename) {
         return new Promise<void>((resolve, reject) => {
@@ -311,13 +548,9 @@ function GarmentViewport({
               return;
             }
             const blob = new Blob(chunks, { type: recorder.mimeType || 'video/webm' });
-            const url = URL.createObjectURL(blob);
-            const link = document.createElement('a');
-            link.download = filename;
-            link.href = url;
-            link.click();
-            window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
-            resolve();
+            void saveExportBlob(blob, filename).then(() => resolve()).catch((reason) => {
+              reject(reason instanceof Error ? reason : new Error('The video could not be saved.'));
+            });
           };
 
           recorder.start(100);
@@ -350,32 +583,125 @@ function GarmentViewport({
       return next;
     };
 
+    const prepareStitchMaterial = (material: THREE.Material) => {
+      const next = new THREE.MeshBasicMaterial({
+        color: stitchColor,
+        // The seam geometry in this source is double-sided. Keep that property
+        // when removing scene lighting from the stitch color calculation.
+        side: material.side,
+        alphaTest: material.alphaTest,
+        transparent: material.transparent,
+        opacity: material.opacity,
+        depthTest: material.depthTest,
+        depthWrite: material.depthWrite,
+        polygonOffset: material.polygonOffset,
+        polygonOffsetFactor: material.polygonOffsetFactor,
+        polygonOffsetUnits: material.polygonOffsetUnits,
+        toneMapped: false,
+        vertexColors: false,
+      });
+      next.name = material.name;
+      stitchMaterialsRef.current.push(next);
+      return next;
+    };
+
+    const prepareMannequinMaterial = (material: THREE.Material) => {
+      const next = material instanceof THREE.MeshStandardMaterial
+        ? material.clone()
+        : new THREE.MeshStandardMaterial({ roughness: 0.82, metalness: 0 });
+      next.map = null;
+      next.color.set(mannequinColor);
+      next.roughness = 0.82;
+      next.metalness = 0;
+      mannequinMaterialsRef.current.push(next);
+      return next;
+    };
+
+    const isEditableGarmentMaterial = (mesh: THREE.Mesh, material: THREE.Material) => {
+      const meshName = mesh.name.toLowerCase();
+      if (modelSource.editableMaterialNames?.length) {
+        return modelSource.editableMaterialNames.some((name) => material.name.toLowerCase() === name.toLowerCase());
+      }
+      if (modelSource.editableMeshKeywords?.length) {
+        return modelSource.editableMeshKeywords.some((keyword) => meshName.includes(keyword.toLowerCase()));
+      }
+      if (modelSource.excludedMeshPrefixes?.some((prefix) => meshName.startsWith(prefix.toLowerCase()))) {
+        return false;
+      }
+      return true;
+    };
+
+    const isStitchMaterial = (material: THREE.Material) => modelSource.stitchMaterialNames?.some((name) => material.name.toLowerCase() === name.toLowerCase()) ?? false;
+    const isMannequinMesh = (mesh: THREE.Mesh) => modelSource.mannequinMeshKeywords?.some((keyword) => mesh.name.toLowerCase().includes(keyword.toLowerCase())) ?? false;
+
     const load = async () => {
-      setStatus('Loading Classic Tee');
+      setStatus(`Loading ${modelSource.label.toLowerCase()} model`);
       setError('');
       garmentMaterialsRef.current = [];
+      stitchMaterialsRef.current = [];
+      mannequinMaterialsRef.current = [];
       garmentMeshesRef.current = [];
       try {
-        const { scene: source } = await new GLTFLoader().loadAsync(CLASSIC_TEE_URL);
+        let source: THREE.Group;
+        if (modelSource.type === 'glb') {
+          const gltf = await new GLTFLoader().loadAsync(modelSource.path);
+          source = gltf.scene;
+        } else {
+          source = await new FBXLoader().loadAsync(modelSource.path);
+        }
+
+        if (modelSource.id === 'essential') {
+          const loader = new THREE.TextureLoader();
+          const [baseColor, normal, roughness, ao, metallic] = await Promise.all([
+            loader.loadAsync(`${import.meta.env.BASE_URL}models/low-poly-hoodie/textures/hudiLP_Mat_BaseColor.png`),
+            loader.loadAsync(`${import.meta.env.BASE_URL}models/low-poly-hoodie/textures/hudiLP_Mat_NormalOpenGL.png`),
+            loader.loadAsync(`${import.meta.env.BASE_URL}models/low-poly-hoodie/textures/hudiLP_Mat_Roughness.png`),
+            loader.loadAsync(`${import.meta.env.BASE_URL}models/low-poly-hoodie/textures/hudiLP_Mat_AO.png`),
+            loader.loadAsync(`${import.meta.env.BASE_URL}models/low-poly-hoodie/textures/hudiLP_Mat_Metallic.png`),
+          ]);
+          baseColor.colorSpace = THREE.SRGBColorSpace;
+          source.traverse((child) => {
+            if (!(child instanceof THREE.Mesh)) return;
+            child.material = new THREE.MeshStandardMaterial({
+              color: garmentColor,
+              map: baseColor,
+              normalMap: normal,
+              roughnessMap: roughness,
+              aoMap: ao,
+              metalnessMap: metallic,
+              roughness: 0.9,
+              metalness: 0,
+            });
+          });
+        }
+
         if (disposed) return;
         const baseOrientation = new THREE.Group();
         baseOrientation.add(source);
+        baseOrientation.rotation.y = modelSource.id === 'essential' ? Math.PI : 0;
         const initialBox = new THREE.Box3().setFromObject(baseOrientation);
         const center = initialBox.getCenter(new THREE.Vector3());
         const size = initialBox.getSize(new THREE.Vector3());
         source.position.sub(center);
         const normalized = new THREE.Group();
         normalized.add(baseOrientation);
-        normalized.scale.setScalar(2.72 / Math.max(size.x, size.y, size.z));
+        normalized.userData.baseScale = 2.72 / Math.max(size.x, size.y, size.z);
+        normalized.scale.setScalar(normalized.userData.baseScale * garmentScaleRef.current);
         modelContainer.add(normalized);
+        garmentRootRef.current = normalized;
 
         source.traverse((child) => {
           if (!(child instanceof THREE.Mesh)) return;
           child.castShadow = true;
           child.receiveShadow = true;
           const materials = Array.isArray(child.material) ? child.material : [child.material];
-          garmentMeshesRef.current.push(child);
-          const prepared = materials.map(prepareMaterial);
+          const editableMaterials = materials.filter((material) => !isMannequinMesh(child) && !isStitchMaterial(material) && isEditableGarmentMaterial(child, material));
+          if (editableMaterials.length) garmentMeshesRef.current.push(child);
+          const prepared = materials.map((material) => {
+            if (isMannequinMesh(child)) return prepareMannequinMaterial(material);
+            if (isStitchMaterial(material)) return prepareStitchMaterial(material);
+            return editableMaterials.includes(material) ? prepareMaterial(material) : material;
+          });
           child.material = prepared.length === 1 ? prepared[0] : prepared;
         });
 
@@ -390,7 +716,7 @@ function GarmentViewport({
       } catch (reason) {
         console.error(reason);
         if (!disposed) {
-          setError('The Classic Tee could not be loaded. Check that classic-tee.glb is in the public folder.');
+          setError('This model could not be loaded. Try a GLB or FBX file.');
           setStatus('');
         }
       }
@@ -419,13 +745,30 @@ function GarmentViewport({
       cameraRef.current = null;
       controlsRef.current = null;
       modelContainerRef.current = null;
+      garmentRootRef.current = null;
       artworkGroupRef.current = null;
       floorRef.current = null;
       garmentBoundsRef.current = null;
       garmentMaterialsRef.current = [];
+      stitchMaterialsRef.current = [];
+      mannequinMaterialsRef.current = [];
       garmentMeshesRef.current = [];
     };
-  }, [apiRef]);
+  }, [modelSource.path, modelSource.id, modelSource.label, modelSource.type, modelSource.editableMaterialNames, modelSource.editableMeshKeywords, modelSource.excludedMeshPrefixes, apiRef]);
+
+  useEffect(() => {
+    const root = garmentRootRef.current;
+    const modelContainer = modelContainerRef.current;
+    if (!root || !modelContainer || typeof root.userData.baseScale !== 'number') return;
+    root.scale.setScalar(root.userData.baseScale * garmentScale);
+    const savedRotation = modelContainer.rotation.y;
+    modelContainer.rotation.y = 0;
+    modelContainer.updateMatrixWorld(true);
+    garmentBoundsRef.current = new THREE.Box3().setFromObject(root);
+    modelContainer.rotation.y = savedRotation;
+    modelContainer.updateMatrixWorld(true);
+    setModelReadyVersion((version) => version + 1);
+  }, [garmentScale]);
 
   useEffect(() => {
     const scene = sceneRef.current;
@@ -459,42 +802,61 @@ function GarmentViewport({
       cancelled = true;
       backgroundTexture?.dispose();
     };
-  }, [backdropColor, backdropImageUrl, transparentBackground]);
+  }, [backdropColor, backdropImageUrl, transparentBackground, modelSource.path]);
 
   useEffect(() => {
     const materials = garmentMaterialsRef.current;
     if (!materials.length) return;
-    materials.forEach((material) => material.color.set(garmentColor));
-    if (!garmentTextureUrl) {
-      materials.forEach((material) => {
-        material.map = material.userData.originalMap ?? null;
-        material.needsUpdate = true;
-      });
-      return;
-    }
+    const { roughness, metalness } = mixFabric(primaryFabric, secondaryFabric, secondaryFabricPercent);
     let active = true;
-    let uploadedTexture: THREE.Texture | null = null;
-    new THREE.TextureLoader().load(garmentTextureUrl, (texture) => {
+    let surfaceTexture: THREE.Texture | null = null;
+    const applySurface = (texture: THREE.Texture) => {
       if (!active) return texture.dispose();
-      texture.colorSpace = THREE.SRGBColorSpace;
-      texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
-      texture.repeat.set(textureScale, textureScale);
-      uploadedTexture = texture;
+      surfaceTexture = texture;
       materials.forEach((material) => {
+        material.color.set(garmentColor);
         material.map = texture;
+        material.roughness = roughness;
+        material.metalness = metalness;
         material.needsUpdate = true;
       });
-    });
+    };
+
+    if (!garmentTextureUrl) {
+      const fabricTexture = createFabricTexture(primaryFabric, secondaryFabric, secondaryFabricPercent, textureScale);
+      if (fabricTexture) applySurface(fabricTexture);
+    } else {
+      new THREE.TextureLoader().load(garmentTextureUrl, (texture) => {
+        if (!active) return texture.dispose();
+        texture.colorSpace = THREE.SRGBColorSpace;
+        applySurface(grayscaleFabricTexture(texture, textureScale));
+      });
+    }
+
     return () => {
       active = false;
-      if (uploadedTexture) {
+      if (surfaceTexture) {
         materials.forEach((material) => {
-          if (material.map === uploadedTexture) material.map = material.userData.originalMap ?? null;
+          if (material.map === surfaceTexture) material.map = null;
         });
-        uploadedTexture.dispose();
+        surfaceTexture.dispose();
       }
     };
-  }, [garmentColor, garmentTextureUrl, textureScale, modelReadyVersion]);
+  }, [garmentColor, garmentTextureUrl, textureScale, primaryFabric, secondaryFabric, secondaryFabricPercent, modelReadyVersion]);
+
+  useEffect(() => {
+    stitchMaterialsRef.current.forEach((material) => {
+      material.color.set(stitchColor);
+      material.needsUpdate = true;
+    });
+  }, [stitchColor, modelReadyVersion]);
+
+  useEffect(() => {
+    mannequinMaterialsRef.current.forEach((material) => {
+      material.color.set(mannequinColor);
+      material.needsUpdate = true;
+    });
+  }, [mannequinColor, modelReadyVersion]);
 
   useEffect(() => {
     const group = artworkGroupRef.current;
@@ -518,9 +880,15 @@ function GarmentViewport({
         const x = center.x + (artwork.x / 100) * size.x * 0.4;
         const y = center.y + (artwork.y / 100) * size.y * 0.34;
         const raycaster = new THREE.Raycaster();
-        const fromFront = artwork.side === 'front';
-        const rayOrigin = new THREE.Vector3(x, y, fromFront ? bounds.max.z + size.z * 2 : bounds.min.z - size.z * 2);
-        const rayDirection = new THREE.Vector3(0, 0, fromFront ? -1 : 1);
+        const sideConfig: Record<GarmentSide, { origin: THREE.Vector3; direction: THREE.Vector3; rotation: number }> = {
+          front: { origin: new THREE.Vector3(x, y, bounds.max.z + size.z * 2), direction: new THREE.Vector3(0, 0, -1), rotation: 0 },
+          back: { origin: new THREE.Vector3(x, y, bounds.min.z - size.z * 2), direction: new THREE.Vector3(0, 0, 1), rotation: Math.PI },
+          left: { origin: new THREE.Vector3(bounds.min.x - size.x * 2, y, center.z), direction: new THREE.Vector3(1, 0, 0), rotation: -Math.PI / 2 },
+          right: { origin: new THREE.Vector3(bounds.max.x + size.x * 2, y, center.z), direction: new THREE.Vector3(-1, 0, 0), rotation: Math.PI / 2 },
+        };
+        const config = sideConfig[artwork.side];
+        const rayOrigin = config.origin.clone();
+        const rayDirection = config.direction.clone();
         const savedRotation = modelContainer.rotation.y;
         modelContainer.rotation.y = 0;
         modelContainer.updateMatrixWorld(true);
@@ -528,6 +896,7 @@ function GarmentViewport({
         let hit = raycaster.intersectObjects(garmentMeshes, false)[0];
         if (!hit) {
           rayOrigin.x = center.x;
+          rayOrigin.z = center.z;
           rayOrigin.y = center.y;
           raycaster.set(rayOrigin, rayDirection);
           hit = raycaster.intersectObjects(garmentMeshes, false)[0];
@@ -538,21 +907,19 @@ function GarmentViewport({
           printTexture.dispose();
           return;
         }
-        const orientation = new THREE.Euler(0, fromFront ? 0 : Math.PI, THREE.MathUtils.degToRad(artwork.rotation));
+        const orientation = new THREE.Euler(0, config.rotation, THREE.MathUtils.degToRad(artwork.rotation));
         const geometry = new DecalGeometry(
           hit.object,
           hit.point,
           orientation,
           new THREE.Vector3(width, height, Math.max(size.z * 0.5, height * 0.2)),
         );
-        const material = new THREE.MeshStandardMaterial({
+        const material = new THREE.MeshBasicMaterial({
           map: printTexture,
           color: '#ffffff',
           transparent: true,
           opacity: artwork.opacity,
           alphaTest: 0.015,
-          roughness: 0.68,
-          metalness: 0,
           depthWrite: false,
           side: THREE.FrontSide,
           polygonOffset: true,
@@ -601,7 +968,7 @@ function GarmentViewport({
     const startY = event.clientY;
     const originalScale = activeArtwork.scale;
     const move = (moveEvent: PointerEvent) => {
-      onArtworkChange(activeArtwork.id, { scale: clamp(originalScale + (moveEvent.clientY - startY) / 120, 0.18, 2.2) });
+      onArtworkChange(activeArtwork.id, { scale: clamp(originalScale + (moveEvent.clientY - startY) / 120, 0.03, 3) });
     };
     const finish = () => {
       window.removeEventListener('pointermove', move);
@@ -622,8 +989,8 @@ function GarmentViewport({
           style={{
             left: `calc(50% + ${activeArtwork.x * 1.15}px)`,
             top: `calc(49% - ${activeArtwork.y * 1.15}px)`,
-            width: `${clamp(92 * activeArtwork.scale * activeArtwork.aspect, 44, 270)}px`,
-            height: `${clamp(92 * activeArtwork.scale, 44, 240)}px`,
+            width: `${clamp(92 * activeArtwork.scale * activeArtwork.aspect, 14, 330)}px`,
+            height: `${clamp(92 * activeArtwork.scale, 14, 300)}px`,
             transform: `translate(-50%, -50%) rotate(${activeArtwork.rotation}deg)`,
           }}
           aria-label="Drag selected artwork to reposition it"
@@ -638,12 +1005,21 @@ function GarmentViewport({
 }
 
 export default function Home() {
+  const [modelKey, setModelKey] = useState<ModelKey>('classicTee');
+  const [customModel, setCustomModel] = useState<ModelSource | null>(null);
   const [garmentColor, setGarmentColor] = useState('#171717');
   const [garmentTextureUrl, setGarmentTextureUrl] = useState('');
   const [garmentTextureName, setGarmentTextureName] = useState('');
+  const [stitchColor, setStitchColor] = useState('#ffffff');
+  const [mannequinColor, setMannequinColor] = useState('#171717');
   const [textureScale, setTextureScale] = useState(3);
+  const [primaryFabric, setPrimaryFabric] = useState<FabricKind>('cotton');
+  const [secondaryFabric, setSecondaryFabric] = useState<FabricKind>('polyester');
+  const [secondaryFabricPercent, setSecondaryFabricPercent] = useState(0);
+  const [garmentScale, setGarmentScale] = useState(1);
   const [artworks, setArtworks] = useState<Artwork[]>([]);
   const [artworkMessage, setArtworkMessage] = useState('');
+  const artworkUploadRef = useRef(0);
   const [activeArtworkId, setActiveArtworkId] = useState<string | null>(null);
   const [viewSide, setViewSide] = useState<GarmentSide>('front');
   const [backdropColor, setBackdropColor] = useState('#ebe8e1');
@@ -654,12 +1030,21 @@ export default function Home() {
   const [lightIntensity, setLightIntensity] = useState(4.4);
   const [saveStatus, setSaveStatus] = useState('New mockup');
   const [isRecording, setIsRecording] = useState(false);
+  const [isExportingPng, setIsExportingPng] = useState(false);
+  const [isExportingApng, setIsExportingApng] = useState(false);
   const viewportApiRef = useRef<ViewportApi | null>(null);
   const artworkInputRef = useRef<HTMLInputElement>(null);
   const textureInputRef = useRef<HTMLInputElement>(null);
+  const modelInputRef = useRef<HTMLInputElement>(null);
   const backdropInputRef = useRef<HTMLInputElement>(null);
 
+  const modelSource = useMemo(() => {
+    if (modelKey === 'custom' && customModel) return customModel;
+    return BUILT_IN_MODELS[modelKey === 'custom' ? 'classicTee' : modelKey];
+  }, [modelKey, customModel]);
+
   const activeArtwork = artworks.find((artwork) => artwork.id === activeArtworkId) ?? null;
+  const exportModelName = modelSource.label.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '');
 
   const updateArtwork = (id: string, update: Partial<Artwork>) => {
     setArtworks((current) => current.map((artwork) => artwork.id === id ? { ...artwork, ...update } : artwork));
@@ -669,16 +1054,14 @@ export default function Home() {
   const addArtworkFiles = (files: FileList | null) => {
     if (!files) return;
     setArtworkMessage('');
-    const available = Math.max(0, 8 - artworks.length);
-    if (files.length > available) setArtworkMessage('You can add up to eight prints.');
-    Array.from(files).slice(0, available).forEach((file) => {
-      if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-        setArtworkMessage('Choose a PNG, JPG, or WebP image.');
-        return;
-      }
+    const generation = artworkUploadRef.current;
+    const { accepted, message } = selectArtworkFiles(files, artworks.length);
+    setArtworkMessage(message);
+    accepted.forEach((file) => {
       const url = URL.createObjectURL(file);
       const image = new Image();
       image.onload = () => {
+        if (generation !== artworkUploadRef.current) { URL.revokeObjectURL(url); return; }
         const id = crypto.randomUUID();
         const artwork: Artwork = {
           id,
@@ -694,14 +1077,14 @@ export default function Home() {
           colorize: false,
           aspect: image.naturalWidth / Math.max(image.naturalHeight, 1),
         };
-        setArtworks((current) => [...current, artwork].slice(0, 8));
+        setArtworks((current) => [...current, artwork].slice(0, MAX_ARTWORK));
         setActiveArtworkId(id);
         setAutoSpin(false);
         setSaveStatus('Unsaved changes');
       };
       image.onerror = () => {
         URL.revokeObjectURL(url);
-        setArtworkMessage('This image could not be opened. Try another file.');
+        if (generation === artworkUploadRef.current) setArtworkMessage('This image could not be opened. Try another file.');
       };
       image.src = url;
     });
@@ -735,10 +1118,38 @@ export default function Home() {
     setSaveStatus('Unsaved changes');
   };
 
+  const handleModelFile = (file: File | undefined) => {
+    if (!file) return;
+    const extension = file.name.split('.').pop()?.toLowerCase();
+    if (extension !== 'glb' && extension !== 'fbx') return;
+    if (customModel?.path) URL.revokeObjectURL(customModel.path);
+    const next: ModelSource = {
+      id: 'custom',
+      label: file.name.replace(/\.(glb|fbx)$/i, ''),
+      detail: `Local ${extension.toUpperCase()} model`,
+      path: URL.createObjectURL(file),
+      type: extension,
+    };
+    setCustomModel(next);
+    setModelKey('custom');
+    artworkUploadRef.current += 1;
+    setArtworks([]);
+    setArtworkMessage('');
+    setActiveArtworkId(null);
+    setSaveStatus('Unsaved changes');
+  };
+
   const savePreset = () => {
     localStorage.setItem('3d-ghost-model-studio-preset', JSON.stringify({
+      modelKey: modelKey === 'custom' ? 'classicTee' : modelKey,
       garmentColor,
+      stitchColor,
+      mannequinColor,
       textureScale,
+      primaryFabric,
+      secondaryFabric,
+      secondaryFabricPercent,
+      garmentScale,
       backdropColor,
       transparentBackground,
       lightIntensity,
@@ -751,11 +1162,20 @@ export default function Home() {
     artworks.forEach((artwork) => URL.revokeObjectURL(artwork.url));
     if (garmentTextureUrl) URL.revokeObjectURL(garmentTextureUrl);
     if (backdropImageUrl) URL.revokeObjectURL(backdropImageUrl);
+    setModelKey('classicTee');
     setGarmentColor('#171717');
+    setStitchColor('#ffffff');
+    setMannequinColor('#171717');
     setGarmentTextureUrl('');
     setGarmentTextureName('');
     setTextureScale(3);
+    setPrimaryFabric('cotton');
+    setSecondaryFabric('polyester');
+    setSecondaryFabricPercent(0);
+    setGarmentScale(1);
+    artworkUploadRef.current += 1;
     setArtworks([]);
+    setArtworkMessage('');
     setActiveArtworkId(null);
     setViewSide('front');
     setBackdropColor('#ebe8e1');
@@ -764,7 +1184,6 @@ export default function Home() {
     setTransparentBackground(false);
     setAutoSpin(false);
     setLightIntensity(4.4);
-    setArtworkMessage('');
     setSaveStatus('Reset complete');
     viewportApiRef.current?.resetCamera();
   };
@@ -775,7 +1194,7 @@ export default function Home() {
     setAutoSpin(false);
     setSaveStatus('Recording 360° video');
     try {
-      await viewportApiRef.current.recordRotation(`3D-Ghost-Model-Studio-Classic-Tee-360-Rotation.webm`);
+      await viewportApiRef.current.recordRotation(`3D-Ghost-Model-Studio-${exportModelName}-360-Rotation.webm`);
       setSaveStatus('360° video exported');
     } catch (reason) {
       console.error(reason);
@@ -785,10 +1204,43 @@ export default function Home() {
     }
   };
 
+  const exportPng = async () => {
+    if (isExportingPng || !viewportApiRef.current) return;
+    setIsExportingPng(true);
+    setAutoSpin(false);
+    setSaveStatus('Rendering PNG');
+    try {
+      await viewportApiRef.current.exportPng(`3D-Ghost-Model-Studio-${exportModelName}-DTF-Mockup.png`);
+      setSaveStatus('PNG exported');
+    } catch (reason) {
+      console.error(reason);
+      setSaveStatus(reason instanceof Error ? reason.message : 'PNG export failed');
+    } finally {
+      setIsExportingPng(false);
+    }
+  };
+
+  const exportAnimatedPng = async () => {
+    if (isExportingApng || !viewportApiRef.current) return;
+    setIsExportingApng(true);
+    setAutoSpin(false);
+    setSaveStatus('Rendering animated 360° PNG');
+    try {
+      await viewportApiRef.current.exportAnimatedPng(`3D-Ghost-Model-Studio-${exportModelName}-360-Rotation-Animated.png`);
+      setSaveStatus('Animated 360° PNG exported');
+    } catch (reason) {
+      console.error(reason);
+      setSaveStatus(reason instanceof Error ? reason.message : 'Animated PNG export failed');
+    } finally {
+      setIsExportingApng(false);
+    }
+  };
+
   return (
     <main className="studio-shell">
       <input ref={artworkInputRef} className="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={(event) => addArtworkFiles(event.target.files)} />
       <input ref={textureInputRef} className="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => handleTextureFile(event.target.files?.[0])} />
+      <input ref={modelInputRef} className="visually-hidden" type="file" accept=".glb,.fbx" onChange={(event) => handleModelFile(event.target.files?.[0])} />
       <input ref={backdropInputRef} className="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => handleBackdropFile(event.target.files?.[0])} />
 
       <header className="topbar">
@@ -800,27 +1252,43 @@ export default function Home() {
           <button className="status-button" type="button" onClick={savePreset}>{saveStatus}</button>
           <button className="button button-ghost" type="button" onClick={resetStudio}>Start over</button>
           <button className="button button-video" type="button" onClick={() => void exportRotation()} disabled={isRecording}>{isRecording ? 'Recording 360°…' : 'Export 360° Video'}</button>
-          <button className="button button-dark" type="button" onClick={() => viewportApiRef.current?.exportPng(`3D-Ghost-Model-Studio-Classic-Tee-DTF-Mockup.png`)}>Export PNG</button>
+          <button className="button button-video" type="button" onClick={() => void exportAnimatedPng()} disabled={isExportingApng}>{isExportingApng ? 'Rendering APNG…' : 'Export 360° APNG'}</button>
+          <button className="button button-dark" type="button" onClick={() => void exportPng()} disabled={isExportingPng}>{isExportingPng ? 'Rendering PNG…' : 'Export PNG'}</button>
         </div>
       </header>
 
       <div className="studio-grid">
-        <aside className="control-panel">
+        <aside className="control-panel model-panel">
           <div className="panel-heading">
             <p className="eyebrow">Garment generator</p>
             <h1>Build your garment</h1>
-            <p>Preview fabric colors and prints on the Classic Tee, then export your mockup.</p>
+            <p>Switch garments, replace fabrics, layer DTF prints, and export a garment mockup.</p>
           </div>
 
           <section className="control-section">
             <div className="section-title"><span>01</span><h2>Garment model</h2></div>
-            <div className="model-option is-active">
-              <span className="garment-glyph" aria-hidden="true">3D</span>
-              <span><strong>Classic Tee</strong><small>Sculpted short sleeve</small></span>
-              <span className="radio-dot" aria-hidden="true" />
+            <div className="model-options">
+              {(Object.keys(BUILT_IN_MODELS) as BuiltInModelKey[]).map((key) => (
+                <button type="button" key={key} className={`model-option ${modelKey === key ? 'is-active' : ''}`} onClick={() => setModelKey(key)} aria-pressed={modelKey === key}>
+                  <span className="garment-glyph">⌁</span>
+                  <span><strong>{BUILT_IN_MODELS[key].label}</strong><small>{BUILT_IN_MODELS[key].detail}</small></span>
+                  <span className="radio-dot" />
+                </button>
+              ))}
+              {customModel && (
+                <button type="button" className={`model-option ${modelKey === 'custom' ? 'is-active' : ''}`} onClick={() => setModelKey('custom')}>
+                  <span className="garment-glyph">3D</span>
+                  <span><strong>{customModel.label}</strong><small>{customModel.detail}</small></span>
+                  <span className="radio-dot" />
+                </button>
+              )}
             </div>
+            <button className="text-action" type="button" onClick={() => modelInputRef.current?.click()}>＋ Import another GLB or FBX model</button>
+            <label className="range-row"><span>Garment size</span><output>{garmentScale.toFixed(2)}×</output><input type="range" min="0.6" max="1.5" step="0.01" value={garmentScale} onChange={(event) => { setGarmentScale(Number(event.target.value)); setSaveStatus('Unsaved changes'); }} /></label>
           </section>
+        </aside>
 
+        <aside className="control-panel customization-panel">
           <section className="control-section">
             <div className="section-title"><span>02</span><h2>Fabric</h2></div>
             <label className="field-label">Garment color</label>
@@ -829,24 +1297,44 @@ export default function Home() {
                 <button type="button" key={swatch} className={`swatch ${garmentColor === swatch ? 'is-active' : ''}`} style={{ '--swatch': swatch } as React.CSSProperties} onClick={() => { setGarmentColor(swatch); setSaveStatus('Unsaved changes'); }} aria-label={`Set garment color to ${swatch}`} />
               ))}
               <label className="custom-color" title="Choose a custom garment color">
-                <input type="color" value={garmentColor} onChange={(event) => setGarmentColor(event.target.value)} />
+                <input type="color" value={garmentColor} onChange={(event) => { setGarmentColor(event.target.value); setSaveStatus('Unsaved changes'); }} />
                 <span>+</span>
               </label>
             </div>
+            {modelSource.id === 'stitchedMannequin' && (
+              <div className="special-material-card">
+                <label className="field-label">Contrast stitching</label>
+                <div className="special-material-row">
+                  <input aria-label="Stitch color" type="color" value={stitchColor} onChange={(event) => { setStitchColor(event.target.value); setSaveStatus('Unsaved changes'); }} />
+                  <output>{stitchColor.toUpperCase()}</output>
+                </div>
+                <label className="field-label">Mannequin color</label>
+                <div className="mannequin-choice">
+                  <button type="button" className={mannequinColor === '#171717' ? 'is-active' : ''} onClick={() => { setMannequinColor('#171717'); setSaveStatus('Unsaved changes'); }}>Black</button>
+                  <button type="button" className={mannequinColor === '#ffffff' ? 'is-active' : ''} onClick={() => { setMannequinColor('#ffffff'); setSaveStatus('Unsaved changes'); }}>White</button>
+                </div>
+              </div>
+            )}
+            <div className="fabric-composer">
+              <div className="fabric-select-grid">
+                <label><span>Primary fabric</span><select value={primaryFabric} onChange={(event) => { setPrimaryFabric(event.target.value as FabricKind); setSaveStatus('Unsaved changes'); }}>{(Object.keys(FABRIC_OPTIONS) as FabricKind[]).map((fabric) => <option key={fabric} value={fabric}>{FABRIC_OPTIONS[fabric].label}</option>)}</select></label>
+                <label><span>Blend fabric</span><select value={secondaryFabric} onChange={(event) => { setSecondaryFabric(event.target.value as FabricKind); setSaveStatus('Unsaved changes'); }}>{(Object.keys(FABRIC_OPTIONS) as FabricKind[]).map((fabric) => <option key={fabric} value={fabric}>{FABRIC_OPTIONS[fabric].label}</option>)}</select></label>
+              </div>
+              <label className="range-row"><span>Fabric blend</span><output>{100 - secondaryFabricPercent}% / {secondaryFabricPercent}%</output><input type="range" min="0" max="100" step="1" value={secondaryFabricPercent} onChange={(event) => { setSecondaryFabricPercent(Number(event.target.value)); setSaveStatus('Unsaved changes'); }} /></label>
+              <p className="composition-summary">{100 - secondaryFabricPercent}% {FABRIC_OPTIONS[primaryFabric].label} · {secondaryFabricPercent}% {FABRIC_OPTIONS[secondaryFabric].label}</p>
+            </div>
             <div className="file-row">
-              <div><strong>Surface texture</strong><small>{garmentTextureName || 'Use original material'}</small></div>
+              <div><strong>Surface texture</strong><small>{garmentTextureName || 'Optional image override'}</small></div>
               <button type="button" onClick={() => textureInputRef.current?.click()}>{garmentTextureUrl ? 'Replace' : 'Upload'}</button>
             </div>
+            <label className="range-row"><span>Texture repeat</span><output>{textureScale.toFixed(1)}×</output><input type="range" min="1" max="10" step="0.5" value={textureScale} onChange={(event) => setTextureScale(Number(event.target.value))} /></label>
             {garmentTextureUrl && (
-              <>
-                <label className="range-row"><span>Texture repeat</span><output>{textureScale.toFixed(1)}×</output><input type="range" min="1" max="10" step="0.5" value={textureScale} onChange={(event) => setTextureScale(Number(event.target.value))} /></label>
-                <button className="text-action danger" type="button" onClick={() => { URL.revokeObjectURL(garmentTextureUrl); setGarmentTextureUrl(''); setGarmentTextureName(''); }}>Remove custom texture</button>
-              </>
+              <button className="text-action danger" type="button" onClick={() => { URL.revokeObjectURL(garmentTextureUrl); setGarmentTextureUrl(''); setGarmentTextureName(''); }}>Remove custom texture</button>
             )}
           </section>
 
           <section className="control-section">
-            <div className="section-title"><span>03</span><h2>DTF artwork</h2><span className="section-count">{artworks.length}/8</span></div>
+            <div className="section-title"><span>03</span><h2>DTF artwork</h2><span className="section-count">{artworks.length}/{MAX_ARTWORK}</span></div>
             <button type="button" className="upload-placeholder" onClick={() => artworkInputRef.current?.click()}>
               <span>＋</span><strong>Add one or more prints</strong><small>Transparent PNG recommended · JPG and WebP supported</small>
             </button>
@@ -867,7 +1355,7 @@ export default function Home() {
             {activeArtwork && (
               <div className="placement-card">
                 <div className="segmented">
-                  {(['front', 'back'] as GarmentSide[]).map((side) => <button key={side} type="button" className={activeArtwork.side === side ? 'is-active' : ''} onClick={() => { updateArtwork(activeArtwork.id, { side }); setViewSide(side); }}>{side}</button>)}
+                  {(['front', 'back', 'left', 'right'] as GarmentSide[]).map((side) => <button key={side} type="button" className={activeArtwork.side === side ? 'is-active' : ''} onClick={() => { updateArtwork(activeArtwork.id, { side }); setViewSide(side); }}>{side}</button>)}
                 </div>
                 <p className="microcopy">Drag the outlined print in the preview, or fine-tune it here.</p>
                 <div className="print-swatches" aria-label="Quick print colors">
@@ -890,7 +1378,7 @@ export default function Home() {
                 </div>
                 <label className="range-row"><span>Horizontal</span><output>{Math.round(activeArtwork.x)}</output><input type="range" min="-100" max="100" value={activeArtwork.x} onChange={(event) => updateArtwork(activeArtwork.id, { x: Number(event.target.value) })} /></label>
                 <label className="range-row"><span>Vertical</span><output>{Math.round(activeArtwork.y)}</output><input type="range" min="-100" max="100" value={activeArtwork.y} onChange={(event) => updateArtwork(activeArtwork.id, { y: Number(event.target.value) })} /></label>
-                <label className="range-row"><span>Scale</span><output>{activeArtwork.scale.toFixed(2)}×</output><input type="range" min="0.18" max="2.2" step="0.02" value={activeArtwork.scale} onChange={(event) => updateArtwork(activeArtwork.id, { scale: Number(event.target.value) })} /></label>
+                <label className="range-row"><span>Scale</span><output>{activeArtwork.scale.toFixed(2)}×</output><input type="range" min="0.03" max="3" step="0.01" value={activeArtwork.scale} onChange={(event) => updateArtwork(activeArtwork.id, { scale: Number(event.target.value) })} /></label>
                 <label className="range-row"><span>Rotation</span><output>{Math.round(activeArtwork.rotation)}°</output><input type="range" min="-180" max="180" value={activeArtwork.rotation} onChange={(event) => updateArtwork(activeArtwork.id, { rotation: Number(event.target.value) })} /></label>
                 <label className="range-row"><span>Opacity</span><output>{Math.round(activeArtwork.opacity * 100)}%</output><input type="range" min="0.2" max="1" step="0.01" value={activeArtwork.opacity} onChange={(event) => updateArtwork(activeArtwork.id, { opacity: Number(event.target.value) })} /></label>
               </div>
@@ -920,14 +1408,21 @@ export default function Home() {
             <div className="stage-actions">
               <button type="button" className={autoSpin ? 'is-active' : ''} onClick={() => setAutoSpin((current) => !current)}>↻ 360° spin</button>
               <div className="view-toggle" aria-label="Garment view">
-                {(['front', 'back'] as GarmentSide[]).map((side) => <button key={side} className={viewSide === side && !autoSpin ? 'is-active' : ''} type="button" onClick={() => { setViewSide(side); setAutoSpin(false); }}>{side}</button>)}
+                {(['front', 'back', 'left', 'right'] as GarmentSide[]).map((side) => <button key={side} className={viewSide === side && !autoSpin ? 'is-active' : ''} type="button" onClick={() => { setViewSide(side); setAutoSpin(false); }}>{side}</button>)}
               </div>
             </div>
           </div>
-          <GarmentViewport
+          <HoodieViewport
+            modelSource={modelSource}
             garmentColor={garmentColor}
             garmentTextureUrl={garmentTextureUrl}
             textureScale={textureScale}
+            primaryFabric={primaryFabric}
+            secondaryFabric={secondaryFabric}
+            secondaryFabricPercent={secondaryFabricPercent}
+            garmentScale={garmentScale}
+            stitchColor={stitchColor}
+            mannequinColor={mannequinColor}
             artworks={artworks}
             activeArtworkId={activeArtworkId}
             viewSide={viewSide}
@@ -940,7 +1435,7 @@ export default function Home() {
             apiRef={viewportApiRef}
           />
           <div className="stage-footer">
-            <span>Classic Tee</span><span>{viewSide} view</span><span>{artworks.length} print{artworks.length === 1 ? '' : 's'}</span><span>Three.js · local files only</span>
+            <span>{modelSource.label}</span><span>{viewSide} view</span><span>{artworks.length} print{artworks.length === 1 ? '' : 's'}</span><span>Three.js · local files only</span>
           </div>
         </section>
       </div>
