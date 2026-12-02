@@ -6,6 +6,10 @@ Design garment mockups in a web browser using React, Three.js, and Vite. The bro
 
 ## Run the app
 
+[Open 3D Ghost Model Studio](https://myahya-del.github.io/3d-ghost-model-studio/) in Chrome or Edge. No installation or account is needed.
+
+### Run from source (optional)
+
 Use Node.js 22.12 or newer and a current Chrome or Edge browser with WebGL 2. In this folder, run:
 
 ```sh
