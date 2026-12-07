@@ -7,6 +7,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { DecalGeometry } from 'three/examples/jsm/geometries/DecalGeometry.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
+import { bindDrape, updateDrape, loadColorways, saveColorways } from './workshop.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
 type BuiltInModelKey =
@@ -16,7 +17,8 @@ type BuiltInModelKey =
   | 'zipPullover'
   | 'longSleeveTee'
   | 'studioTee'
-  | 'stitchedMannequin';
+  | 'stitchedMannequin'
+  | 'stitchedStreetwear';
 type ModelKey = BuiltInModelKey | 'custom';
 type GarmentSide = 'front' | 'back' | 'left' | 'right';
 type FabricKind = keyof typeof FABRIC_OPTIONS;
@@ -53,6 +55,8 @@ type ViewportApi = {
   exportPng: (filename: string) => Promise<void>;
   exportAnimatedPng: (filename: string) => Promise<void>;
   recordRotation: (filename: string) => Promise<void>;
+  exportModel: (filename: string) => Promise<void>;
+  exportViews: (filename: string) => Promise<void>;
   resetCamera: () => void;
 };
 
@@ -118,6 +122,16 @@ const BUILT_IN_MODELS: Record<BuiltInModelKey, ModelSource> = {
     stitchMaterialNames: ['CLEAN_SNOW_WHITE_STITCH_ONLY'],
     mannequinMeshKeywords: ['body', 'shoes'],
   },
+  stitchedStreetwear: {
+    id: 'stitchedStreetwear',
+    label: 'Stitched Streetwear Set',
+    detail: 'Hoodie and pants with individual seams',
+    path: `${import.meta.env.BASE_URL}models/streetwear-stitched.glb`,
+    type: 'glb',
+    editableMaterialNames: ['Studio_Cotton', 'Studio_Ribbing'],
+    stitchMaterialNames: ['Studio_Stitches'],
+    mannequinMeshKeywords: ['mannequin'],
+  },
 };
 
 const GARMENT_SWATCHES = ['#171717', '#eeeae2', '#294f9f', '#6f7561', '#8c2f33', '#c88da5'];
@@ -129,16 +143,16 @@ function clamp(value: number, minimum: number, maximum: number) {
 }
 
 function disposeGroup(group: THREE.Group) {
-  while (group.children.length) {
-    const child = group.children.pop();
-    if (!(child instanceof THREE.Mesh)) continue;
+  group.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
     child.geometry.dispose();
     const materials = Array.isArray(child.material) ? child.material : [child.material];
     materials.forEach((material) => {
       if ('map' in material && material.map instanceof THREE.Texture) material.map.dispose();
       material.dispose();
     });
-  }
+  });
+  group.clear();
 }
 
 function downloadBlob(blob: Blob, filename: string) {
@@ -288,6 +302,11 @@ function HoodieViewport({
   garmentScale,
   stitchColor,
   mannequinColor,
+  seamColors,
+  showStitching,
+  drape,
+  fittingBody,
+  onSeamsChange,
   artworks,
   activeArtworkId,
   viewSide,
@@ -309,6 +328,11 @@ function HoodieViewport({
   garmentScale: number;
   stitchColor: string;
   mannequinColor: string;
+  seamColors: Record<string, string>;
+  showStitching: boolean;
+  drape: number;
+  fittingBody: string;
+  onSeamsChange: (seams: string[]) => void;
   artworks: Artwork[];
   activeArtworkId: string | null;
   viewSide: GarmentSide;
@@ -331,6 +355,11 @@ function HoodieViewport({
   const floorRef = useRef<THREE.Mesh | null>(null);
   const garmentMaterialsRef = useRef<THREE.MeshStandardMaterial[]>([]);
   const stitchMaterialsRef = useRef<THREE.MeshBasicMaterial[]>([]);
+  const drapeBindings = useRef<ReturnType<typeof bindDrape>[]>([]);
+  const drapeRef = useRef(drape);
+  const fittingRoot = useRef<THREE.Group | null>(null);
+  const loadedBounds = useRef<THREE.Box3 | null>(null);
+  useEffect(() => { drapeRef.current = drape; }, [drape]);
   const mannequinMaterialsRef = useRef<THREE.MeshStandardMaterial[]>([]);
   const garmentMeshesRef = useRef<THREE.Mesh[]>([]);
   const garmentBoundsRef = useRef<THREE.Box3 | null>(null);
@@ -340,6 +369,7 @@ function HoodieViewport({
   const rotationCaptureRef = useRef<RotationCapture | null>(null);
   const keyLightRef = useRef<THREE.DirectionalLight | null>(null);
   const [modelReadyVersion, setModelReadyVersion] = useState(0);
+  const [fitLoadVersion, setFitLoadVersion] = useState(0);
   const [status, setStatus] = useState('Preparing garment');
   const [error, setError] = useState('');
 
@@ -613,6 +643,59 @@ function HoodieViewport({
           };
         });
       },
+      async exportModel(filename) {
+        const root = garmentRootRef.current;
+        if (!root) throw new Error('Wait for the garment to load.');
+        const exportRoot = root.clone(true);
+        const { GLTFExporter } = await import('three/examples/jsm/exporters/GLTFExporter.js');
+        const hidden: THREE.Object3D[] = [];
+        exportRoot.traverse((object) => {
+          const material = object instanceof THREE.Mesh ? object.material : null;
+          if (!object.visible || (material instanceof THREE.Material && !material.visible)) hidden.push(object);
+        });
+        hidden.forEach((object) => object.removeFromParent());
+        const result = await new GLTFExporter().parseAsync(exportRoot, { binary: true });
+        if (!(result instanceof ArrayBuffer)) throw new Error('The GLB could not be encoded.');
+        await saveExportBlob(new Blob([result], { type: 'model/gltf-binary' }), filename);
+      },
+      async exportViews(filename) {
+        if (!garmentRootRef.current) throw new Error('Wait for the garment to load.');
+        const restore = beginHighResolution('still');
+        const originalRotation = modelContainer.rotation.y;
+        const originalPosition = camera.position.clone();
+        const originalTarget = controls.target.clone();
+        const originalAspect = camera.aspect;
+        const faceSize = 1920;
+        const result = document.createElement('canvas');
+        result.width = faceSize * 2;
+        result.height = faceSize;
+        try {
+          const context = result.getContext('2d');
+          if (!context) throw new Error('The comparison image could not be created.');
+          renderer.setSize(faceSize, faceSize, false);
+          camera.aspect = 1;
+          camera.position.set(0, 0.2, 5.8);
+          controls.target.set(0, 0.1, 0);
+          controls.update();
+          camera.updateProjectionMatrix();
+          for (const [index, rotation] of [0, Math.PI].entries()) {
+            modelContainer.rotation.y = rotation;
+            renderer.render(scene, camera);
+            context.drawImage(renderer.domElement, index * faceSize, 0);
+          }
+        } finally {
+          modelContainer.rotation.y = originalRotation;
+          camera.position.copy(originalPosition);
+          controls.target.copy(originalTarget);
+          camera.aspect = originalAspect;
+          controls.update();
+          restore();
+        }
+        const blob = await new Promise<Blob>((resolve, reject) => {
+          result.toBlob((image) => image ? resolve(image) : reject(new Error('The comparison image could not be encoded.')), 'image/png');
+        });
+        await saveExportBlob(blob, filename);
+      },
       resetCamera() {
         camera.position.set(0, 0.2, 5.8);
         controls.target.set(0, 0.1, 0);
@@ -632,7 +715,7 @@ function HoodieViewport({
       return next;
     };
 
-    const prepareStitchMaterial = (material: THREE.Material) => {
+    const prepareStitchMaterial = (mesh: THREE.Mesh, material: THREE.Material) => {
       const next = new THREE.MeshBasicMaterial({
         color: stitchColor,
         // The seam geometry in this source is double-sided. Keep that property
@@ -650,6 +733,7 @@ function HoodieViewport({
         vertexColors: false,
       });
       next.name = material.name;
+      next.userData.seam = mesh.name.startsWith('Stitch_') ? mesh.name.slice(7).replaceAll('_', ' ') : '';
       stitchMaterialsRef.current.push(next);
       return next;
     };
@@ -690,6 +774,8 @@ function HoodieViewport({
       stitchMaterialsRef.current = [];
       mannequinMaterialsRef.current = [];
       garmentMeshesRef.current = [];
+      drapeBindings.current = [];
+      onSeamsChange([]);
       try {
         let source: THREE.Group;
         if (modelSource.type === 'glb') {
@@ -739,6 +825,8 @@ function HoodieViewport({
         modelContainer.add(normalized);
         garmentRootRef.current = normalized;
 
+        modelContainer.updateMatrixWorld(true);
+        const localToRoot = normalized.matrixWorld.clone().invert();
         source.traverse((child) => {
           if (!(child instanceof THREE.Mesh)) return;
           child.castShadow = true;
@@ -746,18 +834,27 @@ function HoodieViewport({
           const materials = Array.isArray(child.material) ? child.material : [child.material];
           const editableMaterials = materials.filter((material) => !isMannequinMesh(child) && !isStitchMaterial(material) && isEditableGarmentMaterial(child, material));
           if (editableMaterials.length) garmentMeshesRef.current.push(child);
+          if (modelSource.stitchMaterialNames && (editableMaterials.length || materials.some(isStitchMaterial))) {
+            child.geometry = child.geometry.clone();
+            const meshToRoot = localToRoot.clone().multiply(child.matrixWorld);
+            drapeBindings.current.push(bindDrape(child.geometry, meshToRoot, size.y));
+          }
           const prepared = materials.map((material) => {
             if (isMannequinMesh(child)) return prepareMannequinMaterial(material);
-            if (isStitchMaterial(material)) return prepareStitchMaterial(material);
+            if (isStitchMaterial(material)) return prepareStitchMaterial(child, material);
             return editableMaterials.includes(material) ? prepareMaterial(material) : material;
           });
           child.material = prepared.length === 1 ? prepared[0] : prepared;
         });
 
+        onSeamsChange([...new Set(stitchMaterialsRef.current.map((material) => material.userData.seam).filter(Boolean))]);
+        drapeBindings.current.forEach((binding) => updateDrape(binding, drapeRef.current));
         const currentRotation = modelContainer.rotation.y;
         modelContainer.rotation.y = 0;
         modelContainer.updateMatrixWorld(true);
         garmentBoundsRef.current = new THREE.Box3().setFromObject(normalized);
+        loadedBounds.current = garmentBoundsRef.current.clone();
+        setFitLoadVersion((version) => version + 1);
         modelContainer.rotation.y = currentRotation;
         modelContainer.updateMatrixWorld(true);
         setModelReadyVersion((version) => version + 1);
@@ -810,6 +907,7 @@ function HoodieViewport({
     const modelContainer = modelContainerRef.current;
     if (!root || !modelContainer || typeof root.userData.baseScale !== 'number') return;
     root.scale.setScalar(root.userData.baseScale * garmentScale);
+    drapeBindings.current.forEach((binding) => updateDrape(binding, drape));
     const savedRotation = modelContainer.rotation.y;
     modelContainer.rotation.y = 0;
     modelContainer.updateMatrixWorld(true);
@@ -817,7 +915,45 @@ function HoodieViewport({
     modelContainer.rotation.y = savedRotation;
     modelContainer.updateMatrixWorld(true);
     setModelReadyVersion((version) => version + 1);
-  }, [garmentScale]);
+  }, [garmentScale, drape]);
+
+  useEffect(() => {
+    const container = modelContainerRef.current;
+    const bounds = loadedBounds.current;
+    const bodyMaterials = mannequinMaterialsRef.current;
+    bodyMaterials.forEach((material) => { material.visible = fittingBody === 'built-in'; });
+    if (!container || !bounds || !['male', 'female'].includes(fittingBody)) return;
+    let cancelled = false;
+    new GLTFLoader().loadAsync(`${import.meta.env.BASE_URL}models/fitting-${fittingBody}.glb`)
+      .then(({ scene }) => {
+        if (cancelled) { disposeGroup(scene); return; }
+        const box = new THREE.Box3().setFromObject(scene);
+        const middle = box.getCenter(new THREE.Vector3());
+        const height = box.getSize(new THREE.Vector3()).y;
+        const scale = bounds.getSize(new THREE.Vector3()).y / Math.max(height, 0.01) * 0.98;
+        const wrapper = new THREE.Group();
+        wrapper.add(scene);
+        scene.position.sub(middle);
+        wrapper.scale.setScalar(scale);
+        wrapper.position.copy(bounds.getCenter(new THREE.Vector3()));
+        const material = new THREE.MeshStandardMaterial({ color: mannequinColor, roughness: 0.87 });
+        scene.traverse((object) => {
+          if (!(object instanceof THREE.Mesh)) return;
+          object.material = material;
+        });
+        fittingRoot.current = wrapper;
+        container.add(wrapper);
+      })
+      .catch(() => { if (!cancelled) setError('The selected fitting body could not load.'); });
+    return () => {
+      cancelled = true;
+      if (fittingRoot.current) {
+        disposeGroup(fittingRoot.current);
+        fittingRoot.current.removeFromParent();
+        fittingRoot.current = null;
+      }
+    };
+  }, [fittingBody, fitLoadVersion, mannequinColor]);
 
   useEffect(() => {
     const scene = sceneRef.current;
@@ -896,10 +1032,11 @@ function HoodieViewport({
 
   useEffect(() => {
     stitchMaterialsRef.current.forEach((material) => {
-      material.color.set(stitchColor);
+      material.color.set(seamColors[material.userData.seam] ?? stitchColor);
+      material.visible = showStitching;
       material.needsUpdate = true;
     });
-  }, [stitchColor, modelReadyVersion]);
+  }, [stitchColor, seamColors, showStitching, modelReadyVersion]);
 
   useEffect(() => {
     mannequinMaterialsRef.current.forEach((material) => {
@@ -1062,6 +1199,70 @@ export default function Home() {
   const [garmentTextureName, setGarmentTextureName] = useState('');
   const [stitchColor, setStitchColor] = useState('#ffffff');
   const [mannequinColor, setMannequinColor] = useState('#171717');
+  const [seams, setSeams] = useState<string[]>([]);
+  const [seamColors, setSeamColors] = useState<Record<string, string>>({});
+  const [selectedSeam, setSelectedSeam] = useState('');
+  const [showStitching, setShowStitching] = useState(true);
+  const [drape, setDrape] = useState(0);
+  const [fittingBody, setFittingBody] = useState('built-in');
+  const [colorways, setColorways] = useState(() => loadColorways(window.localStorage));
+  const [colorwayName, setColorwayName] = useState('');
+  const [workshopMessage, setWorkshopMessage] = useState('');
+  const activeSeam = seams.includes(selectedSeam) ? selectedSeam : seams[0];
+  const [workshopExport, setWorkshopExport] = useState(false);
+
+  const rememberColorway = () => {
+    const name = colorwayName.trim();
+    if (!name || modelKey === 'custom') return;
+    const next = [...colorways.filter((entry) => entry.name !== name), {
+      name, modelKey, garmentColor, stitchColor, seamColors, mannequinColor,
+      primaryFabric, secondaryFabric, secondaryFabricPercent, textureScale, drape,
+    }].slice(-12);
+    if (!saveColorways(localStorage, next)) {
+      setWorkshopMessage('This browser could not save the colorway.');
+      return;
+    }
+    setColorways(next);
+    setColorwayName('');
+    setWorkshopMessage(`Saved ${name}.`);
+  };
+
+  const applyColorway = (entry: ReturnType<typeof loadColorways>[number]) => {
+    if (!(entry.modelKey in BUILT_IN_MODELS)) return;
+    setModelKey(entry.modelKey as BuiltInModelKey);
+    setGarmentColor(entry.garmentColor);
+    setStitchColor(entry.stitchColor);
+    setSeamColors(entry.seamColors);
+    setMannequinColor(entry.mannequinColor);
+    setPrimaryFabric(entry.primaryFabric as FabricKind);
+    setSecondaryFabric(entry.secondaryFabric as FabricKind);
+    setSecondaryFabricPercent(entry.secondaryFabricPercent);
+    setTextureScale(entry.textureScale);
+    setDrape(entry.drape);
+    setWorkshopMessage(`Loaded ${entry.name}.`);
+  };
+
+  const removeColorway = (name: string) => {
+    const next = colorways.filter((entry) => entry.name !== name);
+    if (saveColorways(localStorage, next)) {
+      setColorways(next);
+      setWorkshopMessage(`Removed ${name}.`);
+    }
+  };
+
+  const exportWorkshop = async (type: 'exportModel' | 'exportViews') => {
+    const api = viewportApiRef.current;
+    if (!api) return;
+    setWorkshopExport(true);
+    try {
+      await api[type](type === 'exportModel' ? '3D-Ghost-Model-Studio-Garment.glb' : '3D-Ghost-Model-Studio-Front-Back.png');
+      setWorkshopMessage('Export finished.');
+    } catch (error) {
+      setWorkshopMessage(error instanceof Error ? error.message : 'The export did not finish.');
+    } finally {
+      setWorkshopExport(false);
+    }
+  };
   const [textureScale, setTextureScale] = useState(3);
   const [primaryFabric, setPrimaryFabric] = useState<FabricKind>('cotton');
   const [secondaryFabric, setSecondaryFabric] = useState<FabricKind>('polyester');
@@ -1216,6 +1417,10 @@ export default function Home() {
     setGarmentColor('#171717');
     setStitchColor('#ffffff');
     setMannequinColor('#171717');
+    setSeamColors({});
+    setShowStitching(true);
+    setDrape(0);
+    setFittingBody('built-in');
     setGarmentTextureUrl('');
     setGarmentTextureName('');
     setTextureScale(3);
@@ -1336,6 +1541,37 @@ export default function Home() {
             <button className="text-action" type="button" onClick={() => modelInputRef.current?.click()}>＋ Import another GLB or FBX model</button>
             <label className="range-row"><span>Garment size</span><output>{garmentScale.toFixed(2)}×</output><input type="range" min="0.6" max="1.5" step="0.01" value={garmentScale} onChange={(event) => { setGarmentScale(Number(event.target.value)); setSaveStatus('Unsaved changes'); }} /></label>
           </section>
+          <section className="control-section workshop">
+            <h2>Fitting and finish</h2>
+            <label>
+              <span>Fitting body</span>
+              <select aria-label="Fitting body" value={fittingBody} onChange={(event) => setFittingBody(event.target.value)}>
+                <option value="built-in">Original model</option>
+                <option value="none">Garment only</option>
+                <option value="male">Male fitting body</option>
+                <option value="female">Female fitting body</option>
+              </select>
+            </label>
+            {modelSource.stitchMaterialNames && <label className="range-row">
+              <span>Drape preview</span><output>{drape}%</output>
+              <input aria-label="Drape preview" type="range" min="0" max="100" value={drape} onChange={(event) => setDrape(Number(event.target.value))} />
+            </label>}
+            <p>Compare how the garment hangs. The fitting view is a visual guide.</p>
+            <div className="workshop-actions">
+              <button type="button" disabled={workshopExport} onClick={() => void exportWorkshop('exportViews')}>Export front + back</button>
+              <button type="button" disabled={workshopExport} onClick={() => void exportWorkshop('exportModel')}>Export garment GLB</button>
+            </div>
+          </section>
+          <section className="control-section workshop">
+            <h2>Saved colorways</h2>
+            <label><span>Colorway name</span><input value={colorwayName} maxLength={40} onChange={(event) => setColorwayName(event.target.value)} /></label>
+            <button type="button" disabled={!colorwayName.trim() || modelKey === 'custom'} onClick={rememberColorway}>Save colorway</button>
+            {colorways.map((entry) => <div className="colorway-row" key={entry.name}>
+              <button type="button" onClick={() => applyColorway(entry)}>{entry.name}</button>
+              <button type="button" aria-label={`Remove colorway ${entry.name}`} onClick={() => removeColorway(entry.name)}>Remove</button>
+            </div>)}
+            {workshopMessage && <p role="status">{workshopMessage}</p>}
+          </section>
         </aside>
 
         <aside className="control-panel customization-panel">
@@ -1351,13 +1587,25 @@ export default function Home() {
                 <span>+</span>
               </label>
             </div>
-            {modelSource.id === 'stitchedMannequin' && (
+            {modelSource.stitchMaterialNames && (
               <div className="special-material-card">
                 <label className="field-label">Contrast stitching</label>
                 <div className="special-material-row">
                   <input aria-label="Stitch color" type="color" value={stitchColor} onChange={(event) => { setStitchColor(event.target.value); setSaveStatus('Unsaved changes'); }} />
                   <output>{stitchColor.toUpperCase()}</output>
                 </div>
+                <label className="stitch-visibility"><input type="checkbox" checked={showStitching} onChange={(event) => setShowStitching(event.target.checked)} /> Show stitching</label>
+                {activeSeam && <div className="workshop seam-workshop">
+                  <label><span>Individual seam</span><select aria-label="Individual seam" value={activeSeam} onChange={(event) => setSelectedSeam(event.target.value)}>{seams.map((seam) => <option key={seam}>{seam}</option>)}</select></label>
+                  <div className="special-material-row">
+                    <input type="color" aria-label="Selected seam color" value={seamColors[activeSeam] ?? stitchColor} onChange={(event) => setSeamColors({ ...seamColors, [activeSeam]: event.target.value })} />
+                    <button type="button" disabled={!seamColors[activeSeam]} onClick={() => {
+                      const next = { ...seamColors };
+                      delete next[activeSeam];
+                      setSeamColors(next);
+                    }}>Use overall color</button>
+                  </div>
+                </div>}
                 <label className="field-label">Mannequin color</label>
                 <div className="mannequin-choice">
                   <button type="button" className={mannequinColor === '#171717' ? 'is-active' : ''} onClick={() => { setMannequinColor('#171717'); setSaveStatus('Unsaved changes'); }}>Black</button>
@@ -1473,6 +1721,11 @@ export default function Home() {
             garmentScale={garmentScale}
             stitchColor={stitchColor}
             mannequinColor={mannequinColor}
+            seamColors={modelKey === 'stitchedStreetwear' ? seamColors : {}}
+            showStitching={showStitching}
+            drape={drape}
+            fittingBody={fittingBody}
+            onSeamsChange={setSeams}
             artworks={artworks}
             activeArtworkId={activeArtworkId}
             viewSide={viewSide}

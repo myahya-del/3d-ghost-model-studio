@@ -148,3 +148,16 @@ button { color:inherit; }
   .top-actions { flex-wrap:wrap; }
   .button-dark,.button-ghost { display:inline-block; }
 }
+
+.workshop { display:grid; gap:10px; }
+.workshop h2 { margin:0; font-size:15px; font-weight:700; }
+.workshop p { margin:0; color:var(--muted); font-size:12px; line-height:1.45; }
+.workshop label:not(.range-row) { display:grid; gap:5px; font-size:12px; }
+.workshop input:not([type=range]):not([type=color]), .workshop select { width:100%; min-width:0; border:1px solid var(--line); border-radius:6px; padding:7px 8px; background:#fff; color:#171715; }
+.workshop button { border:1px solid var(--line); border-radius:6px; padding:7px 8px; background:#fff; color:#171715; font-size:12px; cursor:pointer; }
+.workshop button:disabled { opacity:.5; cursor:default; }
+.workshop-actions, .colorway-row { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+.colorway-row { grid-template-columns:minmax(0,1fr) auto; }
+.colorway-row button:first-child { text-align:left; overflow-wrap:anywhere; }
+.stitch-visibility { display:flex; align-items:center; gap:6px; font-size:12px; margin:7px 0; }
+.seam-workshop { padding:8px 0; border-block:1px solid var(--line); margin:4px 0 9px; }
