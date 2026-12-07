@@ -1,14 +1,10 @@
 # 3D Ghost Model Studio
 
-Moosa Yahya · CS 319 · Sprint 2
+Moosa Yahya · CS 319 · Sprint 3
 
 Design garment mockups in a web browser using React, Three.js, and Vite. The browser processes models, artwork, and exports locally.
 
 ## Run the app
-
-[Open 3D Ghost Model Studio](https://myahya-del.github.io/3d-ghost-model-studio/) in Chrome or Edge. No installation or account is needed.
-
-### Run from source (optional)
 
 Use Node.js 22.12 or newer and a current Chrome or Edge browser with WebGL 2. In this folder, run:
 
@@ -38,3 +34,18 @@ Run `npm test` from this folder. Tests cover fabric blend values and bounds, art
 - Fabric percentages adjust the preview material. They are not a cloth simulation or a source of production measurements.
 - The preset stores settings and placement details in the current browser, but cannot reopen a full saved project with its original uploads.
 - WebM capture depends on browser and device support. The APNG uses a 640-pixel long edge to keep browser memory use manageable.
+
+## Sprint 3 workshop
+
+Choose **Stitched Streetwear Set** to edit a named seam. Use **Contrast stitching** to change the other seams together, or **Use overall color** to clear a seam override. **Show stitching** gives a quick comparison with the thread hidden.
+
+Under **Fitting and finish**, adjust the drape preview or select a fitting body. Drape is a visual adjustment and can show overlap where the garment and body shapes do not match. It does not estimate production fit. Save a colorway to compare fabric, thread and drape settings later in the same browser. Colorways store settings and are limited to the built-in garments.
+
+**Export front + back** saves a side-by-side PNG at 3840 by 1920. **Export garment GLB** saves the customized garment geometry and materials. Keep using image and video exports to share placed artwork. To open Sprint 3, follow the local setup above. The [earlier Sprint 2 demo](https://myahya-del.github.io/3d-ghost-model-studio/) is also available in a browser.
+
+### Fitting body credits
+
+- **BASE MALE BODY [MESHY]** by EthanFromEngland, [Sketchfab](https://sketchfab.com/3d-models/base-male-body-meshy-aedfb58aa9fc47b9a6b93bfb654d084e), CC BY 4.0.
+- **Stylized Female Base Mesh** by ijiklvn, [Sketchfab](https://sketchfab.com/3d-models/stylized-female-base-mesh-ed45a59e679243be925ba34824d3b45f), CC BY 4.0.
+
+The studio centers, scales and recolors both fitting bodies for preview.
