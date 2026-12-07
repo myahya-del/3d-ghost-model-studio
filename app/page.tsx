@@ -1000,7 +1000,7 @@ function HoodieViewport({
       surfaceTexture = texture;
       materials.forEach((material) => {
         material.color.set(garmentColor);
-        if (modelSource.id === 'stitchedMannequin') material.color.multiplyScalar(0.36);
+        if (modelSource.stitchMaterialNames) material.color.multiplyScalar(0.36);
         material.map = texture;
         material.roughness = roughness;
         material.metalness = metalness;
