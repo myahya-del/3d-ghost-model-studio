@@ -6,6 +6,7 @@ dist/
 .DS_Store
 Thumbs.db
 vendor/formfabric/.venv/
+.formfabric-data/
 **/__pycache__/
 *.pyc
 
