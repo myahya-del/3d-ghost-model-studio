@@ -1,22 +1,22 @@
 {
   "name": "3d-ghost-model-studio",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test"
+    "test": "node --test",
+    "workbench": "node scripts/start-workbench.mjs"
   },
   "dependencies": {
     "react": "19.2.6",
     "react-dom": "19.2.6",
-    "three": "0.185.1",
-    "upng-js": "2.1.0"
+    "three": "0.185.1"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "4.2.1",

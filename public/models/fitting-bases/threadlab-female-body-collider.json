@@ -1,0 +1,23 @@
+{
+  "schema": "threadlab-body-sdf-1",
+  "gender": "female",
+  "dimensions": [
+    60,
+    108,
+    44
+  ],
+  "minimum": [
+    -0.72,
+    0.0,
+    -0.42
+  ],
+  "maximum": [
+    0.72,
+    1.9000000000000001,
+    0.42
+  ],
+  "quantization": 0.00025,
+  "sourceModel": "threadlab-female-fitting-base.glb",
+  "targetHeight": 1.86,
+  "samples": 285120
+}

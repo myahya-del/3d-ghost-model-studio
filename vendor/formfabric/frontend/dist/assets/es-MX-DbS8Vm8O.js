@@ -1,0 +1,2 @@
+var e={"Number of views":`Cantidad de vistas`,"Merge points":`Combinar puntos`,"Merge distance":`Distancia de combinación`,"Merge all":`Combinar todo`,"Shift-click two topology points first":`Primero haz clic con Mayús en dos puntos de topología`,Off:`Apagado`,Paste:`Pegar`,Delete:`Borrar`,Clear:`Borrar`};export{e as esMX};
+//# sourceMappingURL=es-MX-DbS8Vm8O.js.map

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="512" height="512" role="img" aria-label="formfabric">
+<defs>
+<linearGradient id="ffb-tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="32"><stop offset="0" stop-color="#2A2935"/><stop offset="1" stop-color="#16151D"/></linearGradient>
+<linearGradient id="ffb-rim" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="32"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.14"/><stop offset="0.35" stop-color="#FFFFFF" stop-opacity="0.03"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0.06"/></linearGradient>
+<linearGradient id="ffb-bars" gradientUnits="userSpaceOnUse" x1="7" y1="25" x2="25" y2="7"><stop offset="0" stop-color="#f97316"/><stop offset="0.35" stop-color="#ffb347"/><stop offset="0.7" stop-color="#e8577a"/><stop offset="1" stop-color="#7c5cff"/></linearGradient>
+</defs>
+<rect width="32" height="32" rx="7" ry="7" fill="url(#ffb-tile)"/>
+<rect x="0.25" y="0.25" width="31.5" height="31.5" rx="6.8" ry="6.8" fill="none" stroke="url(#ffb-rim)" stroke-width="0.5"/>
+<g fill="url(#ffb-bars)">
+<rect x="7" y="10.5" width="10" height="3"/>
+<rect x="23" y="10.5" width="2" height="3"/>
+<rect x="7" y="18.5" width="2" height="3"/>
+<rect x="15" y="18.5" width="10" height="3"/>
+<rect x="10.5" y="7" width="3" height="2"/>
+<rect x="10.5" y="15" width="3" height="10"/>
+<rect x="18.5" y="7" width="3" height="10"/>
+<rect x="18.5" y="23" width="3" height="2"/>
+</g>
+</svg>
