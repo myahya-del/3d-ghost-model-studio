@@ -628,6 +628,8 @@ html:has(.layout-workbench),body:has(.layout-workbench) {height:100%;overflow:cl
 .formfabric-workspace header div {display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
 .formfabric-workspace iframe {border:0;width:100%;min-height:0;flex:1;background:#202429;}
 .formfabric-workspace > p {padding:12px 16px;}
+.formfabric-start {padding:16px;}
+.formfabric-start p {margin:0 0 12px;}
 
 .repeat-pattern-swatch {
   background-size: 112px 112px;

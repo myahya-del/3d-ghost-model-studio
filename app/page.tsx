@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { createAnimation } from './apng';
 import { encodeRotationVideo } from './rotation-video';
@@ -555,7 +555,7 @@ function colorizeArtworkTexture(texture: THREE.Texture, tint: string) {
   return colorized;
 }
 
-function HoodieViewport({
+const HoodieViewport = memo(function HoodieViewport({
   paused,
   studio,
   onParts,
@@ -746,7 +746,6 @@ function HoodieViewport({
       };
     }
     renderer.setClearColor(0x000000, 0);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.18;
@@ -779,7 +778,14 @@ function HoodieViewport({
     keyLight.castShadow = true;
     keyLight.shadow.bias = -.0001;
     keyLight.shadow.normalBias = .013;
-    keyLight.shadow.mapSize.set(2048, 2048);
+    const previewShadowSize = 1024;
+    const setShadowSize = (size: number) => {
+      if (keyLight.shadow.mapSize.x === size) return;
+      keyLight.shadow.map?.dispose();
+      keyLight.shadow.map = null;
+      keyLight.shadow.mapSize.set(size, size);
+    };
+    setShadowSize(previewShadowSize);
     keyLightRef.current = keyLight;
     scene.add(keyLight);
     const frontFill = new THREE.DirectionalLight('#f4f7ff', 2.2);
@@ -823,11 +829,16 @@ function HoodieViewport({
       camera.bottom = -halfHeight;
       camera.updateProjectionMatrix();
     };
+    const viewportSize = new THREE.Vector2();
     const resize = () => {
       if (exporting) return;
       const width = mount.clientWidth;
       const height = mount.clientHeight;
-      renderer.setSize(width, height, false);
+      if (!width || !height) return;
+      const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5, Math.sqrt(1_400_000 / (width * height)));
+      renderer.getSize(viewportSize);
+      if (renderer.getPixelRatio() !== pixelRatio) renderer.setPixelRatio(pixelRatio);
+      if (viewportSize.x !== width || viewportSize.y !== height) renderer.setSize(width, height, false);
       setFraming(width, height);
       invalidatePreview();
     };
@@ -913,7 +924,7 @@ function HoodieViewport({
       if (exporting) throw new Error('Wait for the current export to finish.');
       updatePrintDepth();
       exporting = true;
-      const pixelRatio = renderer.getPixelRatio();
+      setShadowSize(2048);
       const portrait = mount.clientWidth < mount.clientHeight;
       const longEdge = Math.round(resolution * 16 / 9 / 2) * 2;
       const width = portrait ? resolution : longEdge;
@@ -923,7 +934,7 @@ function HoodieViewport({
       setFraming(width, height);
       return () => {
         exporting = false;
-        renderer.setPixelRatio(pixelRatio);
+        setShadowSize(previewShadowSize);
         resize();
         renderer.render(scene, camera);
       };
@@ -1834,7 +1845,7 @@ function HoodieViewport({
       <div className="orbit-hint">{activeArtwork?'Drag the artwork to place it · Drag outside it to rotate':'Drag to rotate · Scroll to zoom'}</div>
     </div>
   );
-}
+});
 
 export default function Home() {
   const stored=<T,>(key:string,fallback:T):T=>{
@@ -1849,6 +1860,11 @@ export default function Home() {
     if (inspectorRef.current) inspectorRef.current.scrollTop = 0;
   }, [activePanel]);
   const [patternEditorOpen,setPatternEditorOpen]=useState(false);
+  useEffect(() => {
+    if (new URLSearchParams(location.search).get('panel') !== 'pattern-seams') return;
+    setActivePanel('production');
+    productionRef.current?.openBuilder();
+  }, []);
   const [showGuide,setShowGuide]=useState(false);
   const [studio,setStudio]=useState<StudioSettings>(DEFAULT_STUDIO);
   const [parts,setParts]=useState<GarmentPart[]>([]);
@@ -2013,14 +2029,14 @@ export default function Home() {
   const activeArtwork = artworks.find((artwork) => artwork.id === activeArtworkId) ?? null;
   const exportModelName = modelSource.label.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '');
 
-  const updateArtwork = (id: string, update: Partial<Artwork>) => {
+  const updateArtwork = useCallback((id: string, update: Partial<Artwork>) => {
     if(studio.snap){
       if(update.x!==undefined){const nearest=Math.round(update.x/90)*90;if(Math.abs(nearest-update.x)<2)update.x=nearest;}
       if(update.y!==undefined&&Math.abs(update.y)<2)update.y=0;
     }
     setArtworks((current) => current.map((artwork) => artwork.id === id ? { ...artwork, ...update } : artwork));
     setSaveStatus('Unsaved changes');
-  };
+  }, [studio.snap]);
 
   const addArtworkFiles = (files: FileList | null) => {
     const selected=Array.from(files??[]);
