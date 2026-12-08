@@ -603,7 +603,11 @@ const HoodieViewport = memo(function HoodieViewport({
   const mountRef = useRef<HTMLDivElement>(null);
   const pausedRef = useRef(paused);
   const renderDirty = useRef(true);
-  const invalidatePreview = useCallback(() => { renderDirty.current = true; }, []);
+  const requestPreview = useRef<(() => void) | null>(null);
+  const invalidatePreview = useCallback(() => {
+    renderDirty.current = true;
+    requestPreview.current?.();
+  }, []);
 
   useLayoutEffect(() => {
     pausedRef.current = paused;
@@ -677,10 +681,11 @@ const HoodieViewport = memo(function HoodieViewport({
   useEffect(() => {
     placementAngleRef.current = activeArtwork ? -activeArtwork.x * Math.PI / 180 : null;
     selectedPrintRef.current = activeArtwork?.id ?? null;
-  }, [activeArtwork?.x, activeArtwork?.id]);
+    invalidatePreview();
+  }, [activeArtwork?.x, activeArtwork?.id, invalidatePreview]);
 
-  useEffect(() => { spinRef.current = autoSpin; }, [autoSpin]);
-  useEffect(() => { sideRef.current = viewSide; }, [viewSide]);
+  useEffect(() => { spinRef.current = autoSpin; invalidatePreview(); }, [autoSpin, invalidatePreview]);
+  useEffect(() => { sideRef.current = viewSide; invalidatePreview(); }, [viewSide, invalidatePreview]);
   useEffect(() => { garmentScaleRef.current = garmentScale; }, [garmentScale]);
   useEffect(() => {
     if (keyLightRef.current) keyLightRef.current.intensity = lightIntensity;
@@ -751,6 +756,12 @@ const HoodieViewport = memo(function HoodieViewport({
     renderer.toneMappingExposure = 1.18;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.shadowMap.autoUpdate = false;
+    const gl = renderer.getContext();
+    const rendererInfo = gl.getExtension('WEBGL_debug_renderer_info');
+    const softwareRenderer = /swiftshader|llvmpipe|software|basic render driver/i.test(
+      String(gl.getParameter(rendererInfo?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER)),
+    );
     rendererRef.current = renderer;
     mount.appendChild(renderer.domElement);
 
@@ -778,12 +789,13 @@ const HoodieViewport = memo(function HoodieViewport({
     keyLight.castShadow = true;
     keyLight.shadow.bias = -.0001;
     keyLight.shadow.normalBias = .013;
-    const previewShadowSize = 1024;
+    const previewShadowSize = softwareRenderer ? 512 : 1024;
     const setShadowSize = (size: number) => {
       if (keyLight.shadow.mapSize.x === size) return;
       keyLight.shadow.map?.dispose();
       keyLight.shadow.map = null;
       keyLight.shadow.mapSize.set(size, size);
+      renderer.shadowMap.needsUpdate = true;
     };
     setShadowSize(previewShadowSize);
     keyLightRef.current = keyLight;
@@ -835,7 +847,8 @@ const HoodieViewport = memo(function HoodieViewport({
       const width = mount.clientWidth;
       const height = mount.clientHeight;
       if (!width || !height) return;
-      const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5, Math.sqrt(1_400_000 / (width * height)));
+      const budget = softwareRenderer ? 360_000 : 900_000;
+      const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.25, Math.sqrt(budget / (width * height)));
       renderer.getSize(viewportSize);
       if (renderer.getPixelRatio() !== pixelRatio) renderer.setPixelRatio(pixelRatio);
       if (viewportSize.x !== width || viewportSize.y !== height) renderer.setSize(width, height, false);
@@ -895,35 +908,66 @@ const HoodieViewport = memo(function HoodieViewport({
       control.style.visibility = 'visible';
     };
 
-    const animate = () => {
-      frame = requestAnimationFrame(animate);
-      if (exporting || pausedRef.current || document.hidden) return;
+    const scheduleFrame = () => {
+      if (!frame && !disposed && !exporting && !pausedRef.current && !document.hidden) {
+        frame = requestAnimationFrame(animate);
+      }
+    };
+    const animate = (now: number) => {
+      frame = 0;
+      if (exporting || pausedRef.current || document.hidden) {
+        lastFrame = 0;
+        return;
+      }
+      const elapsed = lastFrame ? now - lastFrame : 16.67;
+      if (softwareRenderer && lastFrame && elapsed < 31) {
+        scheduleFrame();
+        return;
+      }
+      const step = Math.min(elapsed, 50) / 16.67;
+      lastFrame = now;
 
       const target = placementAngleRef.current ?? -THREE.MathUtils.degToRad(SIDE_ANGLE[sideRef.current]);
       if (spinRef.current) {
-        modelContainer.rotation.y += 0.008;
-        invalidatePreview();
+        modelContainer.rotation.y += 0.008 * step;
+        renderDirty.current = true;
       } else {
         const difference = Math.atan2(Math.sin(target - modelContainer.rotation.y), Math.cos(target - modelContainer.rotation.y));
         if (Math.abs(difference) > 0.001) {
-          modelContainer.rotation.y += difference * 0.09;
-          invalidatePreview();
+          modelContainer.rotation.y += difference * (1 - Math.pow(.91, step));
+          renderDirty.current = true;
         }
       }
-      controls.update();
-      if (!renderDirty.current) return;
-      renderDirty.current = false;
-      updatePrintDepth();
-      renderer.render(scene, camera);
-      positionArtworkControl();
+      const orbitMoved = controls.update();
+      const angleDelta = Math.abs(modelContainer.rotation.y - shadowAngle);
+      const turning = spinRef.current || Math.abs(Math.sin((target - modelContainer.rotation.y) / 2)) > .0005;
+      if (angleDelta > .001 && (!turning || now - lastShadow >= 66)) {
+        shadowAngle = modelContainer.rotation.y;
+        lastShadow = now;
+        renderer.shadowMap.needsUpdate = true;
+      }
+      if (renderDirty.current) {
+        renderDirty.current = false;
+        updatePrintDepth();
+        renderer.render(scene, camera);
+        positionArtworkControl();
+      }
+      if (turning || orbitMoved) scheduleFrame();
+      else if (!frame) lastFrame = 0;
     };
-    animate();
+    let lastFrame = 0;
+    let lastShadow = 0;
+    let shadowAngle = 0;
+    requestPreview.current = scheduleFrame;
+    document.addEventListener('visibilitychange', invalidatePreview);
+    scheduleFrame();
 
     const beginExport = (resolution: number) => {
       if (!garmentRootRef.current) throw new Error('Wait for the garment to load.');
       if (exporting) throw new Error('Wait for the current export to finish.');
       updatePrintDepth();
       exporting = true;
+      renderer.shadowMap.autoUpdate = true;
       setShadowSize(2048);
       const portrait = mount.clientWidth < mount.clientHeight;
       const longEdge = Math.round(resolution * 16 / 9 / 2) * 2;
@@ -934,6 +978,7 @@ const HoodieViewport = memo(function HoodieViewport({
       setFraming(width, height);
       return () => {
         exporting = false;
+        renderer.shadowMap.autoUpdate = false;
         setShadowSize(previewShadowSize);
         resize();
         renderer.render(scene, camera);
@@ -956,6 +1001,7 @@ const HoodieViewport = memo(function HoodieViewport({
       const rotation = modelContainer.rotation.y, ratio = renderer.getPixelRatio();
       const captureCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, .01, 100);
       exporting = true;
+      renderer.shadowMap.autoUpdate = true;
       try {
         updatePrintDepth();
         for (const member of members) member.visible = false;
@@ -986,6 +1032,8 @@ const HoodieViewport = memo(function HoodieViewport({
         renderer.setClearAlpha(alpha);
         modelContainer.rotation.y = rotation;
         exporting = false;
+        renderer.shadowMap.autoUpdate = false;
+        renderer.shadowMap.needsUpdate = true;
         renderer.setPixelRatio(ratio);
         resize();
         renderer.render(scene, camera);
@@ -1487,6 +1535,8 @@ const HoodieViewport = memo(function HoodieViewport({
           }
         }
         setModelReadyVersion((version) => version + 1);
+        renderer.shadowMap.needsUpdate = true;
+        invalidatePreview();
         setStatus('');
       } catch (reason) {
         console.error(reason);
@@ -1501,6 +1551,8 @@ const HoodieViewport = memo(function HoodieViewport({
     return () => {
       disposed = true;
       cancelAnimationFrame(frame);
+      document.removeEventListener('visibilitychange', invalidatePreview);
+      requestPreview.current = null;
       interruptRecording?.();
       resizeObserver.disconnect();
       controls.removeEventListener('change', invalidatePreview);
@@ -1549,6 +1601,7 @@ const HoodieViewport = memo(function HoodieViewport({
     garmentBoundsRef.current = getPrintBounds(garmentMeshesRef.current);
     modelContainer.rotation.y = savedRotation;
     modelContainer.updateMatrixWorld(true);
+    if (rendererRef.current) rendererRef.current.shadowMap.needsUpdate = true;
     setModelReadyVersion((version) => version + 1);
   }, [garmentScale,studio.width,studio.length,studio.depth,modelSource.path]);
 
@@ -1672,7 +1725,7 @@ const HoodieViewport = memo(function HoodieViewport({
         if(material instanceof THREE.MeshStandardMaterial)material.color.set(studio.seamColors[o.name]||stitchColor);
       }
     });
-    if(rendererRef.current){rendererRef.current.toneMapping=THREE.ACESFilmicToneMapping;rendererRef.current.toneMappingExposure=1.18;rendererRef.current.shadowMap.enabled=studio.shadows;}
+    if(rendererRef.current){rendererRef.current.toneMapping=THREE.ACESFilmicToneMapping;rendererRef.current.toneMappingExposure=1.18;rendererRef.current.shadowMap.enabled=studio.shadows;rendererRef.current.shadowMap.needsUpdate=true;}
     if(keyLightRef.current)keyLightRef.current.position.set(studio.lighting==='dramatic'?6:3.5,5,studio.lighting==='dramatic'?1:4);
   },[studio.hiddenParts,studio.seamColors,studio.seamsVisible,studio.lighting,studio.shadows,stitchColor,modelReadyVersion]);
 
