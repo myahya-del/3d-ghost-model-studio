@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 
 const isLocal = ['127.0.0.1', 'localhost'].includes(window.location.hostname);
 const editorUrl = 'http://127.0.0.1:8280/';
+const workbenchUrl = 'http://127.0.0.1:4184/?panel=pattern-seams';
 
 export default function FormFabricWorkspace({ active, close, onGarment }: {
   active: boolean;
@@ -44,6 +45,18 @@ export default function FormFabricWorkspace({ active, close, onGarment }: {
   }, [active]);
 
   if (!active && instance === null) return null;
+  if (!isLocal) return (
+    <section className="formfabric-workspace" aria-label="Pattern and seams">
+      <header>
+        <h2>Pattern &amp; seams</h2>
+        <button type="button" onClick={close}>Close pattern &amp; seams</button>
+      </header>
+      <div className="formfabric-start">
+        <p>Run Start-Workbench.cmd on Windows, then open the local editor in a new tab.</p>
+        <a className="button button-ghost" href={workbenchUrl} target="_blank" rel="noopener">Open local Pattern &amp; seams</a>
+      </div>
+    </section>
+  );
   const online = connection === 'online';
   return (
     <section className="formfabric-workspace" hidden={!active} aria-label="Pattern and seams">
@@ -62,7 +75,7 @@ export default function FormFabricWorkspace({ active, close, onGarment }: {
         </div>
       </header>
       {online && <p className="formfabric-import-hint">Export your garment as a GLB in FormFabric, then add it to the Library.</p>}
-      {!online && <p role="status">{!isLocal ? 'Start the Windows Workbench to use the pattern editor.' : connection === 'offline' ? 'FormFabric is offline. This panel will reconnect when it starts.' : 'Connecting to FormFabric…'}</p>}
+      {!online && <p role="status">{connection === 'offline' ? 'FormFabric is offline. This panel will reconnect when it starts.' : 'Connecting to FormFabric…'}</p>}
       {instance !== null && <iframe key={instance} hidden={!online} title="FormFabric garment editor" src={editorUrl} />}
     </section>
   );
